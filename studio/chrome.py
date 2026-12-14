@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (QDialog, QFrame, QGraphicsDropShadowEffect,
                                QVBoxLayout)
 
 from .design import APP_NAME, label, logo_pixmap, svg_icon
+from .i18n import tr
+from .theme import get_palette_tokens, get_theme
 
 
 class RecentStore:
@@ -83,10 +85,10 @@ class TitleBar(QFrame):
         search_layout = QHBoxLayout(self.search_button)
         search_layout.setContentsMargins(10, 0, 8, 0)
         search_layout.setSpacing(8)
-        search_icon = label("")
-        search_icon.setPixmap(svg_icon("search", "#94A3B8", 14).pixmap(14, 14))
-        search_layout.addWidget(search_icon)
-        search_layout.addWidget(label("Araç veya dosya ara...", "hint"), 1)
+        self.search_icon = label("")
+        search_layout.addWidget(self.search_icon)
+        self.search_label = label(tr("search_placeholder"), "hint")
+        search_layout.addWidget(self.search_label, 1)
         search_layout.addWidget(label("Ctrl+K", "kbd"))
         row.addWidget(self.search_button)
 
@@ -96,42 +98,52 @@ class TitleBar(QFrame):
         self.min_btn.setObjectName("winBtn")
         self.min_btn.setFixedSize(34, 30)
         self.min_btn.setCursor(Qt.PointingHandCursor)
-        self.min_btn.setToolTip("Küçült")
-        self.min_btn.setAccessibleName("Küçült")
-        self.min_btn.setIcon(svg_icon("minimize", "#CBD5E1", 15))
         self.min_btn.clicked.connect(window.showMinimized)
 
         self.max_btn = QPushButton()
         self.max_btn.setObjectName("winBtn")
         self.max_btn.setFixedSize(34, 30)
         self.max_btn.setCursor(Qt.PointingHandCursor)
-        self.max_btn.setToolTip("Büyüt")
-        self.max_btn.setAccessibleName("Büyüt veya geri yükle")
-        self.max_btn.setIcon(svg_icon("maximize", "#CBD5E1", 14))
         self.max_btn.clicked.connect(self.toggle_maximize)
 
         self.close_btn = QPushButton()
         self.close_btn.setObjectName("winCloseBtn")
         self.close_btn.setFixedSize(34, 30)
         self.close_btn.setCursor(Qt.PointingHandCursor)
-        self.close_btn.setToolTip("Kapat")
-        self.close_btn.setAccessibleName("Kapat")
-        self.close_btn.setIcon(svg_icon("close", "#E2E8F0", 15))
         self.close_btn.clicked.connect(window.close)
 
         self.about_btn = QPushButton()
         self.about_btn.setObjectName("winBtn")
         self.about_btn.setFixedSize(32, 30)
         self.about_btn.setCursor(Qt.PointingHandCursor)
-        self.about_btn.setToolTip("Hakkında")
-        self.about_btn.setAccessibleName("Hakkında")
-        self.about_btn.setIcon(svg_icon("info", "#94A3B8", 15))
         self.about_btn.clicked.connect(self.open_about.emit)
 
         row.addWidget(self.about_btn)
         row.addWidget(self.min_btn)
         row.addWidget(self.max_btn)
         row.addWidget(self.close_btn)
+        self.retranslate_ui()
+        self.apply_theme()
+
+    def retranslate_ui(self):
+        self.search_button.setAccessibleName(tr("search_accessible"))
+        self.search_label.setText(tr("search_placeholder"))
+        self.about_btn.setToolTip(tr("about"))
+        self.about_btn.setAccessibleName(tr("about"))
+        self.min_btn.setToolTip(tr("minimize"))
+        self.min_btn.setAccessibleName(tr("minimize"))
+        self.max_btn.setAccessibleName(tr("maximize_accessible"))
+        self.close_btn.setToolTip(tr("close"))
+        self.close_btn.setAccessibleName(tr("close"))
+        self.sync_maximized()
+
+    def apply_theme(self, theme_name=None):
+        tokens = get_palette_tokens(theme_name)
+        self.search_icon.setPixmap(svg_icon("search", tokens["icon_muted"], 14).pixmap(14, 14))
+        self.about_btn.setIcon(svg_icon("info", tokens["icon_muted"], 15))
+        self.min_btn.setIcon(svg_icon("minimize", tokens["icon"], 15))
+        self.close_btn.setIcon(svg_icon("close", tokens["icon"], 15))
+        self.sync_maximized()
 
     def toggle_maximize(self):
         if self.window_ref.isMaximized():
@@ -142,8 +154,9 @@ class TitleBar(QFrame):
 
     def sync_maximized(self):
         maximized = self.window_ref.isMaximized()
-        self.max_btn.setIcon(svg_icon("restore" if maximized else "maximize", "#CBD5E1", 14))
-        self.max_btn.setToolTip("Geri Yükle" if maximized else "Büyüt")
+        tokens = get_palette_tokens()
+        self.max_btn.setIcon(svg_icon("restore" if maximized else "maximize", tokens["icon"], 14))
+        self.max_btn.setToolTip(tr("restore") if maximized else tr("maximize"))
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -207,11 +220,12 @@ class ToastCard(QFrame):
         text = label(message, "", True)
         row.addWidget(text, 1)
 
+        tokens = get_palette_tokens()
         dismiss = QPushButton()
         dismiss.setObjectName("winBtn")
         dismiss.setFixedSize(24, 24)
         dismiss.setCursor(Qt.PointingHandCursor)
-        dismiss.setIcon(svg_icon("close", "#94A3B8", 13))
+        dismiss.setIcon(svg_icon("close", tokens["icon_muted"], 13))
         dismiss.clicked.connect(lambda: self.closed.emit(self))
         row.addWidget(dismiss, 0, Qt.AlignTop)
 
@@ -309,14 +323,15 @@ class CommandPalette(QDialog):
         outer.setContentsMargins(14, 14, 14, 14)
         outer.setSpacing(10)
 
+        tokens = get_palette_tokens()
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
         icon = label("")
-        icon.setPixmap(svg_icon("search", "#818CF8", 16).pixmap(16, 16))
+        icon.setPixmap(svg_icon("search", tokens["accent"], 16).pixmap(16, 16))
         search_row.addWidget(icon)
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Komut, araç veya son dosya ara...")
-        self.input.setAccessibleName("Komut arama")
+        self.input.setPlaceholderText(tr("palette_placeholder"))
+        self.input.setAccessibleName(tr("palette_accessible"))
         self.input.textChanged.connect(self.populate)
         self.input.installEventFilter(self)
         search_row.addWidget(self.input, 1)
@@ -343,7 +358,7 @@ class CommandPalette(QDialog):
                 continue
             subtitle = entry.get("subtitle", "")
             text = f"{entry['title']}   ·   {subtitle}" if subtitle else entry["title"]
-            item = QListWidgetItem(svg_icon(entry.get("icon", "arrow"), "#A5B4FC", 16), text)
+            item = QListWidgetItem(svg_icon(entry.get("icon", "arrow"), get_palette_tokens()["accent"], 16), text)
             item.setData(Qt.UserRole, entry)
             item.setSizeHint(QSize(0, 38))
             self.results.addItem(item)

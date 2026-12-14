@@ -1,4 +1,4 @@
-"""Figma tarzı koyu tuval, yüzen araç çubuğu ve gerçek metin/görsel/çizim düzenleme stüdyosu."""
+"""Figma tarzı tuval, yüzen araç çubuğu ve gerçek metin/görsel/çizim düzenleme stüdyosu."""
 import math
 from pathlib import Path
 
@@ -8,16 +8,17 @@ from PySide6.QtGui import (QBrush, QColor, QIcon, QImage, QKeySequence, QPainter
                            QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QDoubleSpinBox, QFileDialog,
                                QFrame, QGraphicsDropShadowEffect, QGraphicsLineItem,
-                               QGraphicsObject, QGraphicsPathItem, QGraphicsPolygonItem,
-                               QGraphicsRectItem, QGraphicsScene, QGraphicsView,
-                               QHBoxLayout, QInputDialog, QLineEdit, QListWidget,
-                               QListWidgetItem, QMenu, QMessageBox, QPushButton,
-                               QScrollArea, QSpinBox, QSplitter, QStackedWidget,
-                               QTextEdit, QVBoxLayout, QWidget)
+                               QGraphicsObject, QGraphicsPolygonItem, QGraphicsScene,
+                               QGraphicsView, QHBoxLayout, QInputDialog, QLineEdit,
+                               QListWidget, QListWidgetItem, QMenu, QMessageBox,
+                               QPushButton, QScrollArea, QSpinBox, QSplitter,
+                               QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from .design import button, label, svg_icon, tool_button
+from .design import button, label, refresh_widget_icons, svg_icon, tool_button
 from .files import dropped_paths
+from .i18n import tr
 from .pdfmodel import PdfModel
+from .theme import get_palette_tokens
 
 
 def raster(page, scale):
@@ -188,7 +189,7 @@ class ImagePlacementItem(QGraphicsObject):
 
 
 class DrawPropertyBar(QFrame):
-    """Çizim araçları ve canlı görsel yerleştirme için ince koyu tema özellik şeridi."""
+    """Çizim araçları ve canlı görsel yerleştirme için ince tema uyumlu özellik şeridi."""
     confirm_image = Signal()
     cancel_image = Signal()
 
@@ -198,7 +199,7 @@ class DrawPropertyBar(QFrame):
         shadow = QGraphicsDropShadowEffect(self)
         shadow.setBlurRadius(22)
         shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 150))
+        shadow.setColor(QColor(0, 0, 0, 140))
         self.setGraphicsEffect(shadow)
 
         self.stroke_color = "#3B82F6"
@@ -211,10 +212,9 @@ class DrawPropertyBar(QFrame):
         self.draw_widgets = []
         self.image_widgets = []
 
-        self.color_btn = QPushButton("Renk")
+        self.color_btn = QPushButton(tr("prop_color"))
         self.color_btn.setObjectName("swatchBtn")
         self.color_btn.setCursor(Qt.PointingHandCursor)
-        self.color_btn.setToolTip("Çizgi Rengi")
         self.color_btn.clicked.connect(self._pick_stroke)
         outer.addWidget(self.color_btn)
         self.draw_widgets.append(self.color_btn)
@@ -224,49 +224,67 @@ class DrawPropertyBar(QFrame):
         self.width_spin.setValue(2)
         self.width_spin.setSuffix(" pt")
         self.width_spin.setFixedWidth(74)
-        self.width_spin.setToolTip("Çizgi Kalınlığı (1–10 pt)")
-        self.width_spin.setAccessibleName("Çizgi kalınlığı")
         outer.addWidget(self.width_spin)
         self.draw_widgets.append(self.width_spin)
 
-        self.dashed_btn = QPushButton("Düz")
+        self.dashed_btn = QPushButton(tr("prop_solid"))
         self.dashed_btn.setObjectName("swatchBtn")
         self.dashed_btn.setCheckable(True)
         self.dashed_btn.setCursor(Qt.PointingHandCursor)
-        self.dashed_btn.setToolTip("Düz veya kesikli çizgi")
-        self.dashed_btn.toggled.connect(lambda checked: self.dashed_btn.setText("Kesikli" if checked else "Düz"))
+        self.dashed_btn.toggled.connect(self._sync_dash_text)
         outer.addWidget(self.dashed_btn)
         self.draw_widgets.append(self.dashed_btn)
 
-        self.transparent_cb = QCheckBox("Şeffaf")
+        self.transparent_cb = QCheckBox(tr("prop_transparent"))
         self.transparent_cb.setChecked(True)
-        self.transparent_cb.setToolTip("Dikdörtgen içi şeffaf veya dolgulu")
         self.transparent_cb.toggled.connect(self._sync_fill_enabled)
         outer.addWidget(self.transparent_cb)
 
-        self.fill_btn = QPushButton("Dolgu")
+        self.fill_btn = QPushButton(tr("prop_fill"))
         self.fill_btn.setObjectName("swatchBtn")
         self.fill_btn.setCursor(Qt.PointingHandCursor)
-        self.fill_btn.setToolTip("Dikdörtgen Dolgu Rengi")
         self.fill_btn.clicked.connect(self._pick_fill)
         outer.addWidget(self.fill_btn)
 
-        self.img_hint = label("Sürükleyin ve köşelerden boyutlandırın", "hint")
+        self.img_hint = label(tr("img_place_hint"), "hint")
         outer.addWidget(self.img_hint)
         self.image_widgets.append(self.img_hint)
 
-        self.confirm_btn = button("Yerleştir", self.confirm_image.emit, "primary", icon_name="check")
+        self.confirm_btn = button(tr("place_btn"), self.confirm_image.emit, "primary", icon_name="check")
         self.confirm_btn.setFixedHeight(28)
         outer.addWidget(self.confirm_btn)
         self.image_widgets.append(self.confirm_btn)
 
-        self.cancel_btn = button("İptal", self.cancel_image.emit, icon_name="close")
+        self.cancel_btn = button(tr("cancel_btn"), self.cancel_image.emit, icon_name="close")
         self.cancel_btn.setFixedHeight(28)
         outer.addWidget(self.cancel_btn)
         self.image_widgets.append(self.cancel_btn)
 
         self._refresh_swatches()
         self._sync_fill_enabled(True)
+        self.retranslate_ui()
+
+    def _sync_dash_text(self, checked):
+        self.dashed_btn.setText(tr("prop_dashed") if checked else tr("prop_solid"))
+
+    def retranslate_ui(self):
+        self.color_btn.setText(tr("prop_color"))
+        self.color_btn.setToolTip(tr("prop_color_tip"))
+        self.width_spin.setToolTip(tr("prop_width_tip"))
+        self.width_spin.setAccessibleName(tr("prop_width_acc"))
+        self._sync_dash_text(self.dashed_btn.isChecked())
+        self.dashed_btn.setToolTip(tr("prop_dash_tip"))
+        self.transparent_cb.setText(tr("prop_transparent"))
+        self.transparent_cb.setToolTip(tr("prop_transparent_tip"))
+        self.fill_btn.setText(tr("prop_fill"))
+        self.fill_btn.setToolTip(tr("prop_fill_tip"))
+        self.img_hint.setText(tr("img_place_hint"))
+        self.confirm_btn.setText(tr("place_btn"))
+        self.cancel_btn.setText(tr("cancel_btn"))
+
+    def apply_theme(self, theme_name=None):
+        refresh_widget_icons(self, theme_name)
+        self._refresh_swatches()
 
     def _refresh_swatches(self):
         for btn, hex_color in ((self.color_btn, self.stroke_color), (self.fill_btn, self.fill_color)):
@@ -278,13 +296,13 @@ class DrawPropertyBar(QFrame):
         self.fill_btn.setEnabled(not transparent)
 
     def _pick_stroke(self):
-        c = QColorDialog.getColor(QColor(self.stroke_color), self, "Çizgi Rengi")
+        c = QColorDialog.getColor(QColor(self.stroke_color), self, tr("pick_stroke_color"))
         if c.isValid():
             self.stroke_color = c.name()
             self._refresh_swatches()
 
     def _pick_fill(self):
-        c = QColorDialog.getColor(QColor(self.fill_color), self, "Dolgu Rengi")
+        c = QColorDialog.getColor(QColor(self.fill_color), self, tr("pick_fill_color"))
         if c.isValid():
             self.fill_color = c.name()
             self.transparent_cb.setChecked(False)
@@ -462,7 +480,7 @@ class FloatingToolbar(QFrame):
         shadow = QGraphicsDropShadowEffect(self)
         shadow.setBlurRadius(28)
         shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 170))
+        shadow.setColor(QColor(0, 0, 0, 150))
         self.setGraphicsEffect(shadow)
 
         self.row = QHBoxLayout(self)
@@ -503,14 +521,15 @@ class Editor(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(10)
-        top.addWidget(label("PDF Düzenle", "title"))
+        self.editor_title_lbl = label(tr("editor_title"), "title")
+        top.addWidget(self.editor_title_lbl)
         self.doc_badge = label("", "badge")
         self.doc_badge.hide()
         top.addWidget(self.doc_badge)
         top.addStretch()
-        self.open_button = button("PDF Seç", self.choose, icon_name="folder")
-        self.close_button = button("PDF'i Kaldır", self.close_document, icon_name="close")
-        self.save_button = button("Farklı Kaydet", self.save, "primary", icon_name="save")
+        self.open_button = button(tr("open_pdf"), self.choose, icon_name="folder")
+        self.close_button = button(tr("close_pdf"), self.close_document, icon_name="close")
+        self.save_button = button(tr("save_as"), self.save, "primary", icon_name="save")
         top.addWidget(self.open_button)
         top.addWidget(self.close_button)
         top.addWidget(self.save_button)
@@ -524,13 +543,16 @@ class Editor(QWidget):
         center = QVBoxLayout(empty)
         center.setAlignment(Qt.AlignCenter)
         center.setSpacing(14)
-        icon = label("")
-        icon.setAlignment(Qt.AlignCenter)
-        icon.setPixmap(svg_icon("edit", "#818CF8", 40).pixmap(40, 40))
-        center.addWidget(icon)
-        center.addWidget(label("PDF Seç veya Sürükle-Bırak", "heading"))
-        center.addWidget(label("Metinleri düzenleyin, fotoğraf ve çizim ekleyin veya kaldırın.", "hint", True), 0, Qt.AlignHCenter)
-        center.addWidget(button("PDF Seç", self.choose, "primary", icon_name="folder"), 0, Qt.AlignHCenter)
+        self.empty_icon = label("")
+        self.empty_icon.setAlignment(Qt.AlignCenter)
+        self.empty_icon.setPixmap(svg_icon("edit", "#818CF8", 40).pixmap(40, 40))
+        center.addWidget(self.empty_icon)
+        self.empty_title_lbl = label(tr("editor_drop_title"), "heading")
+        center.addWidget(self.empty_title_lbl)
+        self.empty_hint_lbl = label(tr("editor_drop_hint"), "hint", True)
+        center.addWidget(self.empty_hint_lbl, 0, Qt.AlignHCenter)
+        self.empty_open_btn = button(tr("open_pdf"), self.choose, "primary", icon_name="folder")
+        center.addWidget(self.empty_open_btn, 0, Qt.AlignHCenter)
         self.stack.addWidget(empty)
 
         split = QSplitter()
@@ -544,7 +566,8 @@ class Editor(QWidget):
         left_box = QVBoxLayout(left_panel)
         left_box.setContentsMargins(8, 10, 8, 8)
         left_box.setSpacing(8)
-        left_box.addWidget(label("Sayfalar", "hint"))
+        self.pages_lbl = label(tr("pages"), "hint")
+        left_box.addWidget(self.pages_lbl)
 
         self.thumbs = QListWidget()
         self.thumbs.setMinimumWidth(96)
@@ -561,16 +584,20 @@ class Editor(QWidget):
 
         page_bar = QHBoxLayout()
         page_bar.setSpacing(4)
-        page_bar.addWidget(tool_button("rotate", "90° Döndür", lambda: self.page_action("rotate")))
-        page_bar.addWidget(tool_button("arrow_up", "Sayfayı Yukarı Taşı", lambda: self.page_action("up")))
-        page_bar.addWidget(tool_button("arrow_down", "Sayfayı Aşağı Taşı", lambda: self.page_action("down")))
-        page_bar.addWidget(tool_button("trash", "Sayfayı Sil", lambda: self.page_action("delete")))
+        self.rotate_btn = tool_button("rotate", tr("rotate_90"), lambda: self.page_action("rotate"))
+        self.page_up_btn = tool_button("arrow_up", tr("page_up"), lambda: self.page_action("up"))
+        self.page_down_btn = tool_button("arrow_down", tr("page_down"), lambda: self.page_action("down"))
+        self.page_del_btn = tool_button("trash", tr("page_delete"), lambda: self.page_action("delete"))
+        page_bar.addWidget(self.rotate_btn)
+        page_bar.addWidget(self.page_up_btn)
+        page_bar.addWidget(self.page_down_btn)
+        page_bar.addWidget(self.page_del_btn)
         left_box.addLayout(page_bar)
         split.addWidget(left_panel)
 
         self.scene = QGraphicsScene(self)
         self.view = Canvas(self.scene)
-        self.view.setStyleSheet("QGraphicsView { background: #090A0F; border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; }")
+        self.view.setObjectName("pdfCanvas")
         self.view.setMinimumWidth(220)
         self.view.setRenderHint(QPainter.SmoothPixmapTransform)
         self.view.draw_style_provider = self._current_draw_style
@@ -588,51 +615,51 @@ class Editor(QWidget):
 
         self.floating = FloatingToolbar(self.view.viewport())
         self.tool_buttons = {}
-        tools = [
-            ("select", "cursor", "Seçim / Nesne ve Metin"),
-            ("edit_text", "text_edit", "Metin Düzenle"),
-            ("text", "text_add", "Yeni Metin Ekle"),
-            ("image", "image", "Görsel Ekle"),
-            ("line", "line", "Çizgi Ekle"),
-            ("rect", "rect", "Dikdörtgen / Çerçeve"),
-            ("arrow", "arrow_draw", "Ok Ekle"),
-            ("clean_region", "clean_region", "Bölge Temizle"),
-            ("whiteout", "eraser", "Beyaz Kapatıcı"),
-            ("highlight", "highlight", "Vurgula"),
+        self._tool_specs = [
+            ("select", "cursor", "tool_select"),
+            ("edit_text", "text_edit", "tool_edit_text"),
+            ("text", "text_add", "tool_text"),
+            ("image", "image", "tool_image"),
+            ("line", "line", "tool_line"),
+            ("rect", "rect", "tool_rect"),
+            ("arrow", "arrow_draw", "tool_arrow"),
+            ("clean_region", "clean_region", "tool_clean_region"),
+            ("whiteout", "eraser", "tool_whiteout"),
+            ("highlight", "highlight", "tool_highlight"),
         ]
-        for key, ico, tip in tools:
-            btn = tool_button(ico, tip, lambda checked=False, k=key: self.activate_tool(k), checkable=True)
+        for key, ico, tip_key in self._tool_specs:
+            btn = tool_button(ico, tr(tip_key), lambda checked=False, k=key: self.activate_tool(k), checkable=True)
             btn.setFixedSize(29, 29)
             self.floating.row.addWidget(btn)
             self.tool_buttons[key] = btn
 
         self.floating.add_divider()
-        self.delete_obj_btn = tool_button("trash", "Seçileni Sil (Delete)", self.delete_selected)
+        self.delete_obj_btn = tool_button("trash", tr("delete_selected"), self.delete_selected)
         self.delete_obj_btn.setFixedSize(29, 29)
         self.delete_obj_btn.setEnabled(False)
         self.floating.row.addWidget(self.delete_obj_btn)
 
         self.floating.add_divider()
-        self.undo = tool_button("undo", "Geri Al (Ctrl+Z)", lambda: self.history(False))
-        self.redo = tool_button("redo", "Yinele (Ctrl+Y)", lambda: self.history(True))
+        self.undo = tool_button("undo", tr("undo"), lambda: self.history(False))
+        self.redo = tool_button("redo", tr("redo"), lambda: self.history(True))
         self.undo.setFixedSize(29, 29)
         self.redo.setFixedSize(29, 29)
         self.floating.row.addWidget(self.undo)
         self.floating.row.addWidget(self.redo)
         self.floating.add_divider()
-        zoom_out = tool_button("zoom_out", "Uzaklaştır", lambda: self.magnify(1 / 1.25))
-        zoom_out.setFixedSize(28, 28)
-        self.floating.row.addWidget(zoom_out)
+        self.zoom_out_btn = tool_button("zoom_out", tr("zoom_out"), lambda: self.magnify(1 / 1.25))
+        self.zoom_out_btn.setFixedSize(28, 28)
+        self.floating.row.addWidget(self.zoom_out_btn)
         self.zoom_button = QPushButton("%100")
         self.zoom_button.setObjectName("pillTool")
         self.zoom_button.setCursor(Qt.PointingHandCursor)
-        self.zoom_button.setToolTip("Sayfaya Sığdır")
+        self.zoom_button.setToolTip(tr("zoom_fit"))
         self.zoom_button.setFixedHeight(28)
         self.zoom_button.clicked.connect(lambda: self.magnify(0))
         self.floating.row.addWidget(self.zoom_button)
-        zoom_in = tool_button("zoom_in", "Yakınlaştır", lambda: self.magnify(1.25))
-        zoom_in.setFixedSize(28, 28)
-        self.floating.row.addWidget(zoom_in)
+        self.zoom_in_btn = tool_button("zoom_in", tr("zoom_in"), lambda: self.magnify(1.25))
+        self.zoom_in_btn.setFixedSize(28, 28)
+        self.floating.row.addWidget(self.zoom_in_btn)
         self.floating.hide()
 
         scroll = QScrollArea()
@@ -645,11 +672,12 @@ class Editor(QWidget):
         props = QVBoxLayout(panel)
         props.setContentsMargins(14, 14, 14, 14)
         props.setSpacing(9)
-        props.addWidget(label("Metin Özellikleri", "heading"))
+        self.text_props_lbl = label(tr("text_props"), "heading")
+        props.addWidget(self.text_props_lbl)
         self.text = QTextEdit()
         self.text.setAcceptRichText(False)
-        self.text.setAccessibleName("Metin içeriği")
-        self.text.setPlaceholderText("Sayfada bir metne tıklayın")
+        self.text.setAccessibleName(tr("text_content_acc"))
+        self.text.setPlaceholderText(tr("text_placeholder"))
         self.text.setFixedHeight(92)
         props.addWidget(self.text)
 
@@ -660,20 +688,22 @@ class Editor(QWidget):
         self.size.setDecimals(1)
         self.size.setSuffix(" pt")
         self.size.setValue(12)
-        self.size.setAccessibleName("Yazı boyutu")
+        self.size.setAccessibleName(tr("font_size_acc"))
         style.addWidget(self.size, 1)
-        self.ink = button("Renk", self.pick_color)
+        self.ink = button(tr("prop_color"), self.pick_color)
         style.addWidget(self.ink)
         props.addLayout(style)
 
-        self.apply_button = button("Metni Uygula", self.apply, "primary", icon_name="check")
-        self.delete_button = button("Metni Sil", lambda: self.apply(delete=True), "danger", icon_name="trash")
+        self.apply_button = button(tr("apply_text"), self.apply, "primary", icon_name="check")
+        self.delete_button = button(tr("delete_text"), lambda: self.apply(delete=True), "danger", icon_name="trash")
         props.addWidget(self.apply_button)
         props.addWidget(self.delete_button)
 
         props.addSpacing(10)
-        props.addWidget(label("Sayfa İşlemleri", "heading"))
-        props.addWidget(button("Filigran Ekle", self.watermark, icon_name="watermark"))
+        self.page_actions_lbl = label(tr("page_actions"), "heading")
+        props.addWidget(self.page_actions_lbl)
+        self.watermark_btn = button(tr("add_watermark"), self.watermark, icon_name="watermark")
+        props.addWidget(self.watermark_btn)
         props.addStretch()
         split.addWidget(scroll)
         split.setStretchFactor(1, 1)
@@ -693,6 +723,59 @@ class Editor(QWidget):
         self.save_button.setEnabled(False)
         self.set_tool("select")
         self.clear_selection()
+
+    def retranslate_ui(self):
+        self.editor_title_lbl.setText(tr("editor_title"))
+        self.open_button.setText(tr("open_pdf"))
+        self.close_button.setText(tr("close_pdf"))
+        self.save_button.setText(tr("save_as"))
+        self.empty_title_lbl.setText(tr("editor_drop_title"))
+        self.empty_hint_lbl.setText(tr("editor_drop_hint"))
+        self.empty_open_btn.setText(tr("open_pdf"))
+        self.pages_lbl.setText(tr("pages"))
+        self.rotate_btn.setToolTip(tr("rotate_90"))
+        self.rotate_btn.setAccessibleName(tr("rotate_90"))
+        self.page_up_btn.setToolTip(tr("page_up"))
+        self.page_up_btn.setAccessibleName(tr("page_up"))
+        self.page_down_btn.setToolTip(tr("page_down"))
+        self.page_down_btn.setAccessibleName(tr("page_down"))
+        self.page_del_btn.setToolTip(tr("page_delete"))
+        self.page_del_btn.setAccessibleName(tr("page_delete"))
+        for key, _ico, tip_key in self._tool_specs:
+            btn = self.tool_buttons[key]
+            btn.setToolTip(tr(tip_key))
+            btn.setAccessibleName(tr(tip_key))
+        self.delete_obj_btn.setToolTip(tr("delete_selected"))
+        self.delete_obj_btn.setAccessibleName(tr("delete_selected"))
+        self.undo.setToolTip(tr("undo"))
+        self.undo.setAccessibleName(tr("undo"))
+        self.redo.setToolTip(tr("redo"))
+        self.redo.setAccessibleName(tr("redo"))
+        self.zoom_out_btn.setToolTip(tr("zoom_out"))
+        self.zoom_out_btn.setAccessibleName(tr("zoom_out"))
+        self.zoom_button.setToolTip(tr("zoom_fit"))
+        self.zoom_in_btn.setToolTip(tr("zoom_in"))
+        self.zoom_in_btn.setAccessibleName(tr("zoom_in"))
+        self.text_props_lbl.setText(tr("text_props"))
+        self.text.setAccessibleName(tr("text_content_acc"))
+        self.text.setPlaceholderText(tr("text_placeholder"))
+        self.size.setAccessibleName(tr("font_size_acc"))
+        self.ink.setText(tr("prop_color"))
+        self.apply_button.setText(tr("apply_text"))
+        self.delete_button.setText(tr("delete_text"))
+        self.page_actions_lbl.setText(tr("page_actions"))
+        self.watermark_btn.setText(tr("add_watermark"))
+        self.draw_bar.retranslate_ui()
+        for n in range(self.thumbs.count()):
+            self.thumbs.item(n).setToolTip(tr("page_n", n=n + 1))
+        if self.model is not None:
+            self.update_footer()
+
+    def apply_theme(self, theme_name=None):
+        refresh_widget_icons(self, theme_name)
+        tokens = get_palette_tokens(theme_name)
+        self.empty_icon.setPixmap(svg_icon("edit", tokens["accent"], 40).pixmap(40, 40))
+        self.draw_bar.apply_theme(theme_name)
 
     def _setup_shortcuts(self):
         self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
@@ -749,7 +832,7 @@ class Editor(QWidget):
         if self.notify:
             self.notify(message, level)
         elif level in ("warning", "error"):
-            QMessageBox.warning(self, "PDF Düzenle", message)
+            QMessageBox.warning(self, tr("editor_title"), message)
 
     def alert(self, exc):
         self._toast(str(exc), "error")
@@ -829,29 +912,20 @@ class Editor(QWidget):
         if tool in ("text", "whiteout", "highlight", "clean_region", "line", "rect", "arrow"):
             self.clear_selection()
         self.set_tool(tool)
-        hints = {
-            "select": "Düzenlemek için metin, fotoğraf veya çizime tıklayın.",
-            "edit_text": "Düzenlemek istediğiniz metne tıklayın.",
-            "text": "Yeni metin yerleştirmek için sayfada bir noktaya tıklayın.",
-            "line": "Çizgi çizmek için sürükleyin (Shift: yatay/dikey).",
-            "rect": "Dikdörtgen / çerçeve çizmek için sürükleyin (Shift: kare).",
-            "arrow": "Ok çizmek için sürükleyin (Shift: yatay/dikey).",
-            "clean_region": "Temizlemek istediğiniz leke veya çizgi alanını sürükleyip seçin.",
-            "whiteout": "Kapatmak istediğiniz alanı sürükleyip seçin.",
-            "highlight": "Vurgulamak istediğiniz alanı sürükleyip seçin.",
-        }
-        if tool in hints:
-            self.status.setText(hints[tool])
+        hint_key = f"hint_{tool}"
+        text = tr(hint_key)
+        if text != hint_key:
+            self.status.setText(text)
 
     def thumb_menu(self, pos):
         if not self.model or self.thumbs.itemAt(pos) is None:
             return
         menu = QMenu(self)
-        menu.addAction("90° Döndür", lambda: self.page_action("rotate"))
-        menu.addAction("Yukarı Taşı", lambda: self.page_action("up"))
-        menu.addAction("Aşağı Taşı", lambda: self.page_action("down"))
+        menu.addAction(tr("rotate_90"), lambda: self.page_action("rotate"))
+        menu.addAction(tr("menu_up"), lambda: self.page_action("up"))
+        menu.addAction(tr("menu_down"), lambda: self.page_action("down"))
         menu.addSeparator()
-        menu.addAction("Sayfayı Sil", lambda: self.page_action("delete"))
+        menu.addAction(tr("page_delete"), lambda: self.page_action("delete"))
         menu.exec(self.thumbs.mapToGlobal(pos))
 
     def dragEnterEvent(self, event):
@@ -866,7 +940,7 @@ class Editor(QWidget):
                 break
 
     def choose(self):
-        path, _ = QFileDialog.getOpenFileName(self, "PDF Seç", "", "PDF (*.pdf)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("dialog_choose_pdf") if tr("dialog_choose_pdf") != "dialog_choose_pdf" else tr("open_pdf"), "", "PDF (*.pdf)")
         if path:
             self.load(path)
 
@@ -874,8 +948,8 @@ class Editor(QWidget):
         if self.model and (self.model.dirty or self.pending()):
             choice = QMessageBox.question(
                 self,
-                "Değişiklikler",
-                "Belgedeki değişiklikler kaydedilsin mi?",
+                tr("unsaved_title"),
+                tr("unsaved_prompt"),
                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
                 QMessageBox.Save,
             )
@@ -950,7 +1024,7 @@ class Editor(QWidget):
         for n in range(len(self.model.doc)):
             item = QListWidgetItem(str(n + 1), self.thumbs)
             item.setSizeHint(QSize(84, 96))
-            item.setToolTip(f"Sayfa {n + 1}")
+            item.setToolTip(tr("page_n", n=n + 1))
         self.thumbs.setCurrentRow(self.index)
         self.thumbs.blockSignals(False)
         self.render()
@@ -1001,12 +1075,13 @@ class Editor(QWidget):
         self.page_images = self.model.images(self.index)
         self.page_drawings = self.model.drawings(self.index)
 
+        # Belge sayfası her temada gerçek beyaz kağıt renginde kalır
         paper = self.scene.addRect(QRectF(0, 0, page.rect.width, page.rect.height), QPen(Qt.NoPen), QBrush(Qt.white))
         paper.setZValue(-1)
         shadow = QGraphicsDropShadowEffect()
         shadow.setBlurRadius(36)
         shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 175))
+        shadow.setColor(QColor(0, 0, 0, 165))
         paper.setGraphicsEffect(shadow)
 
         scale = min(3 * max(1.0, self.zoom), 4200 / max(page.rect.width, page.rect.height))
@@ -1043,9 +1118,9 @@ class Editor(QWidget):
         self.render()
 
     def update_footer(self):
-        dirty = "  ·  Kaydedilmedi" if self.model.dirty else ""
+        dirty = tr("dirty_suffix") if self.model.dirty else ""
         self.doc_badge.setText(f"{self.model.path.name}  ·  {self.index + 1}/{len(self.model.doc)}{dirty}")
-        self.status.setText(f"{self.model.path.name}   ·   Sayfa {self.index + 1} / {len(self.model.doc)}{dirty}")
+        self.status.setText(tr("footer_status", name=self.model.path.name, current=self.index + 1, total=len(self.model.doc), dirty=dirty))
         self.undo.setEnabled(self.model.position > 0)
         self.redo.setEnabled(self.model.position < len(self.model.versions) - 1)
 
@@ -1086,7 +1161,7 @@ class Editor(QWidget):
         self.ink.setIcon(QIcon(swatch))
 
     def pick_color(self):
-        color = QColorDialog.getColor(QColor(self.color), self, "Metin Rengi")
+        color = QColorDialog.getColor(QColor(self.color), self, tr("pick_text_color"))
         if color.isValid():
             self.set_color(color.name())
 
@@ -1154,7 +1229,7 @@ class Editor(QWidget):
                 self.model.highlight(self.index, pdf_rect)
             elif self.tool == "clean_region":
                 self.model.clean_region(self.index, pdf_rect)
-                self._toast("Seçilen bölge temizlendi.", "success")
+                self._toast(tr("toast_region_cleaned"), "success")
             self.render()
         except Exception as exc:
             self.alert(exc)
@@ -1183,7 +1258,7 @@ class Editor(QWidget):
                     width=style["width"],
                     dashed=style["dashed"],
                 )
-                self._toast("Çizgi eklendi.", "success")
+                self._toast(tr("toast_line_added"), "success")
             elif self.tool == "arrow":
                 self.model.draw_arrow(
                     self.index,
@@ -1193,7 +1268,7 @@ class Editor(QWidget):
                     width=style["width"],
                     dashed=style["dashed"],
                 )
-                self._toast("Ok eklendi.", "success")
+                self._toast(tr("toast_arrow_added"), "success")
             elif self.tool == "rect":
                 pdf_rect = fitz.Rect(pdf_p1, pdf_p2).normalize()
                 self.model.draw_rect(
@@ -1204,7 +1279,7 @@ class Editor(QWidget):
                     dashed=style["dashed"],
                     fill_color=style["fill"],
                 )
-                self._toast("Dikdörtgen eklendi.", "success")
+                self._toast(tr("toast_rect_added"), "success")
             self.render()
         except Exception as exc:
             self.alert(exc)
@@ -1234,7 +1309,7 @@ class Editor(QWidget):
             self.anchor = point
             rect = fitz.Rect(point.x, point.y - 12, point.x + 120, point.y + 4)
             self.set_tool("select")
-            self.status.setText("Yeni metni sağdaki özellikler paneline yazıp Uygula'ya basın.")
+            self.status.setText(tr("hint_new_text"))
             box = (rect * page.rotation_matrix).normalize()
             pen = QPen(QColor("#6366F1"), 1.5)
             pen.setCosmetic(True)
@@ -1282,8 +1357,8 @@ class Editor(QWidget):
                 )
                 self.outline.setZValue(35)
                 self.delete_obj_btn.setEnabled(True)
-                kind_label = "Fotoğraf" if obj["kind"] == "image" else "Çizim"
-                self.status.setText(f"{kind_label} seçildi · Kaldırmak için Delete tuşuna veya sil butonuna basın.")
+                kind_label = tr("obj_photo") if obj["kind"] == "image" else tr("obj_drawing")
+                self.status.setText(tr("obj_selected_status", kind=kind_label))
                 return
         self.update_footer()
 
@@ -1299,10 +1374,10 @@ class Editor(QWidget):
         try:
             if obj["kind"] == "image":
                 self.model.delete_image(self.index, obj["xref"], obj["bbox"])
-                self._toast("Fotoğraf kaldırıldı.", "success")
+                self._toast(tr("toast_image_removed"), "success")
             else:
                 self.model.delete_drawing(self.index, obj["bbox"], obj.get("width", 1.0))
-                self._toast("Çizim kaldırıldı.", "success")
+                self._toast(tr("toast_drawing_removed"), "success")
             self.render()
         except Exception as exc:
             self.alert(exc)
@@ -1333,7 +1408,7 @@ class Editor(QWidget):
         self.clear_selection()
         self.placement = (kind, path)
         self.set_tool("signature" if kind == "signature" else "text")
-        self.status.setText("Yerleştirmek için sayfa üzerinde bir noktaya tıklayın.")
+        self.status.setText(tr("hint_place_point"))
 
     def start_image_placement(self, path):
         if not self.model:
@@ -1346,7 +1421,7 @@ class Editor(QWidget):
             self.image_placer = None
         pm = QPixmap(str(path))
         if pm.isNull():
-            self._toast("Görsel dosyası açılamadı.", "error")
+            self._toast(tr("toast_image_open_err"), "error")
             self.set_tool("select")
             return
         page = self.model.doc[self.index]
@@ -1367,7 +1442,7 @@ class Editor(QWidget):
         self.scene.addItem(placer)
         self.image_placer = placer
         self.set_tool("image")
-        self.status.setText("Görseli sürükleyip boyutlandırın, ardından Yerleştir veya Enter ile onaylayın.")
+        self.status.setText(tr("hint_image_place"))
 
     def confirm_image_placement(self):
         if not self.model or self.image_placer is None:
@@ -1387,7 +1462,7 @@ class Editor(QWidget):
             self.image_placer = None
             self.set_tool("select")
             self.render()
-            self._toast("Görsel sayfaya eklendi.", "success")
+            self._toast(tr("toast_image_added"), "success")
             return True
         except Exception as exc:
             self.alert(exc)
@@ -1405,9 +1480,9 @@ class Editor(QWidget):
             return
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Görsel Seç",
+            tr("dialog_choose_image"),
             "",
-            "Görseller (*.png *.jpg *.jpeg *.webp)",
+            tr("filter_images"),
         )
         if path:
             self.start_image_placement(path)
@@ -1417,7 +1492,7 @@ class Editor(QWidget):
     def choose_signature(self):
         if not self.model:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "İmza Görselini Seç", "", "Görsel (*.png *.jpg *.jpeg *.webp *.bmp)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("dialog_choose_sig"), "", "Görsel (*.png *.jpg *.jpeg *.webp *.bmp)")
         if path:
             self.place("signature", path)
         else:
@@ -1428,7 +1503,7 @@ class Editor(QWidget):
             return
         if self.pending() and not self.apply():
             return
-        text, ok = QInputDialog.getText(self, "Filigran", "Filigran metni:")
+        text, ok = QInputDialog.getText(self, tr("dialog_watermark_title"), tr("dialog_watermark_prompt"))
         if ok and text.strip():
             try:
                 self.model.watermark(self.index, text.strip())
@@ -1445,7 +1520,7 @@ class Editor(QWidget):
         i = self.index
         try:
             if action == "delete" and len(doc) == 1:
-                raise ValueError("Belgede en az bir sayfa kalmalı.")
+                raise ValueError(tr("err_min_page"))
             if (action == "up" and i == 0) or (action == "down" and i == len(doc) - 1):
                 return
             with self.model.edit("Sayfa düzenleme"):
@@ -1478,15 +1553,15 @@ class Editor(QWidget):
             return False
         if self.pending() and not self.apply():
             return False
-        name = self.model.path.with_name(self.model.path.stem + " - düzenlendi.pdf")
-        path, _ = QFileDialog.getSaveFileName(self, "PDF'i Farklı Kaydet", str(name), "PDF (*.pdf)")
+        name = self.model.path.with_name(self.model.path.stem + tr("edited_suffix"))
+        path, _ = QFileDialog.getSaveFileName(self, tr("dialog_save_pdf"), str(name), "PDF (*.pdf)")
         if not path:
             return False
         try:
             self.model.save(path)
             self.update_footer()
             self.saved.emit(str(self.model.path))
-            self._toast(f"PDF kaydedildi: {Path(path).name}", "success")
+            self._toast(tr("toast_pdf_saved", name=Path(path).name), "success")
             return True
         except Exception as exc:
             self.alert(exc)

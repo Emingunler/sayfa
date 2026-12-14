@@ -9,7 +9,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDia
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from converters.registry import detect_category, targets_for
-from .design import LABELS, button, label, page_layout, svg_icon
+from .design import button, label, page_layout, refresh_widget_icons, svg_icon
+from .i18n import tr
+from .theme import get_palette_tokens
 from .work import JobThread
 
 
@@ -62,30 +64,28 @@ class FilesPage(QWidget):
         self.last_folder = None
         self.setAcceptDrops(True)
 
-        subtitle = (
-            "PDF ve görselleri ekleyin, sürükleyerek sırasını belirleyip tek belgede birleştirin."
-            if merge else
-            "Belgeleri, görselleri, tabloları ve medyayı ekleyin; her dosya için çıktı biçimi seçin."
-        )
-        layout = page_layout(self, LABELS[3 if merge else 1], subtitle)
+        title = tr("nav_merge") if merge else tr("nav_convert")
+        subtitle = tr("merge_subtitle") if merge else tr("convert_subtitle")
+        layout = page_layout(self, title, subtitle)
 
         self.selection_bar = QWidget()
         selection = QHBoxLayout(self.selection_bar)
         selection.setContentsMargins(0, 0, 0, 0)
         selection.setSpacing(8)
         self.select_button = QToolButton()
-        self.select_button.setText("Tümünü Seç")
+        self.select_button.setText(tr("select_all"))
         self.select_button.setCursor(Qt.PointingHandCursor)
         self.select_button.setPopupMode(QToolButton.MenuButtonPopup)
         menu = QMenu(self.select_button)
-        menu.addAction("Seçimi Tersine Çevir", lambda: self.mark_rows("invert"))
-        menu.addAction("İşaretleri Kaldır", lambda: self.mark_rows("none"))
+        self.invert_action = menu.addAction(tr("invert_selection"), lambda: self.mark_rows("invert"))
+        self.clear_marks_action = menu.addAction(tr("clear_marks"), lambda: self.mark_rows("none"))
         self.select_button.setMenu(menu)
         self.select_button.clicked.connect(lambda: self.mark_rows("toggle"))
         selection.addWidget(self.select_button)
-        self.remove_button = button("Seçilenleri Kaldır", self.remove, icon_name="trash")
+        self.remove_button = button(tr("remove_selected"), self.remove, icon_name="trash")
         selection.addWidget(self.remove_button)
-        selection.addWidget(button("Tümünü Temizle", self.clear_files, icon_name="close"))
+        self.clear_all_button = button(tr("clear_all"), self.clear_files, icon_name="close")
+        selection.addWidget(self.clear_all_button)
         selection.addStretch()
         layout.addWidget(self.selection_bar)
         self.selection_bar.hide()
@@ -102,13 +102,16 @@ class FilesPage(QWidget):
         middle = QVBoxLayout(self.empty_card)
         middle.setAlignment(Qt.AlignCenter)
         middle.setSpacing(14)
-        picture = label("")
-        picture.setAlignment(Qt.AlignCenter)
-        picture.setPixmap(svg_icon("merge" if merge else "upload", "#818CF8", 40).pixmap(40, 40))
-        middle.addWidget(picture)
-        middle.addWidget(label("PDF veya görselleri buraya bırakın" if merge else "Dosyaları buraya bırakın", "heading"))
-        middle.addWidget(label("Çoklu dosya seçimi ve sürükle-bırak desteklenir.", "hint"))
-        middle.addWidget(button("Dosya Seç", self.choose, "primary", icon_name="plus"), 0, Qt.AlignHCenter)
+        self.empty_picture = label("")
+        self.empty_picture.setAlignment(Qt.AlignCenter)
+        self.empty_picture.setPixmap(svg_icon("merge" if merge else "upload", "#818CF8", 40).pixmap(40, 40))
+        middle.addWidget(self.empty_picture)
+        self.empty_title = label(tr("drop_merge_title") if merge else tr("drop_convert_title"), "heading")
+        middle.addWidget(self.empty_title)
+        self.empty_hint = label(tr("drop_multi_hint"), "hint")
+        middle.addWidget(self.empty_hint)
+        self.empty_pick_btn = button(tr("choose_files"), self.choose, "primary", icon_name="plus")
+        middle.addWidget(self.empty_pick_btn, 0, Qt.AlignHCenter)
         self.stack.addWidget(self.empty_card)
 
         self.list = FileList()
@@ -126,12 +129,17 @@ class FilesPage(QWidget):
         row = QHBoxLayout(self.tools)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        row.addWidget(button("Dosya Ekle", self.choose, icon_name="plus"))
+        self.add_btn = button(tr("add_files"), self.choose, icon_name="plus")
+        row.addWidget(self.add_btn)
+        self.up_btn = None
+        self.down_btn = None
         if merge:
-            row.addWidget(button("Yukarı", lambda: self.move(-1), icon_name="arrow_up"))
-            row.addWidget(button("Aşağı", lambda: self.move(1), icon_name="arrow_down"))
+            self.up_btn = button(tr("move_up"), lambda: self.move(-1), icon_name="arrow_up")
+            self.down_btn = button(tr("move_down"), lambda: self.move(1), icon_name="arrow_down")
+            row.addWidget(self.up_btn)
+            row.addWidget(self.down_btn)
         row.addStretch()
-        self.start = button("PDF Oluştur" if merge else "Dönüştür", self.begin, "primary", icon_name="check")
+        self.start = button(tr("create_pdf") if merge else tr("convert_btn"), self.begin, "primary", icon_name="check")
         row.addWidget(self.start)
         layout.addWidget(self.tools)
         self.tools.hide()
@@ -144,10 +152,58 @@ class FilesPage(QWidget):
         bottom = QHBoxLayout()
         self.status = label("", "hint", True)
         bottom.addWidget(self.status, 1)
-        self.reveal = button("Çıktı Klasörünü Aç", self.open_folder, icon_name="folder")
+        self.reveal = button(tr("open_output_folder"), self.open_folder, icon_name="folder")
         self.reveal.hide()
         bottom.addWidget(self.reveal)
         layout.addLayout(bottom)
+
+    def retranslate_ui(self):
+        self._page_title_label.setText(tr("nav_merge") if self.merge else tr("nav_convert"))
+        self._page_subtitle_label.setText(tr("merge_subtitle") if self.merge else tr("convert_subtitle"))
+        self.select_button.setText(tr("select_all"))
+        self.invert_action.setText(tr("invert_selection"))
+        self.clear_marks_action.setText(tr("clear_marks"))
+        self.remove_button.setText(tr("remove_selected"))
+        self.clear_all_button.setText(tr("clear_all"))
+        self.empty_title.setText(tr("drop_merge_title") if self.merge else tr("drop_convert_title"))
+        self.empty_hint.setText(tr("drop_multi_hint"))
+        self.empty_pick_btn.setText(tr("choose_files"))
+        self.add_btn.setText(tr("add_files"))
+        if self.up_btn is not None:
+            self.up_btn.setText(tr("move_up"))
+        if self.down_btn is not None:
+            self.down_btn.setText(tr("move_down"))
+        self.start.setText(tr("create_pdf") if self.merge else tr("convert_btn"))
+        self.reveal.setText(tr("open_output_folder"))
+
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            path = Path(item.data(Qt.UserRole))
+            row_w = self.list.itemWidget(item)
+            if row_w is not None:
+                box = row_w.findChild(QCheckBox)
+                if box is not None:
+                    box.setAccessibleName(tr("mark_file_accessible", name=path.name))
+                combo = row_w.findChild(QComboBox)
+                if combo is not None:
+                    combo.setAccessibleName(tr("format_file_accessible", name=path.name))
+                    for ci in range(combo.count()):
+                        fmt = combo.itemData(ci)
+                        combo.setItemText(ci, self._format_label(fmt))
+        self.sync_marks()
+
+    def apply_theme(self, theme_name=None):
+        refresh_widget_icons(self, theme_name)
+        tokens = get_palette_tokens(theme_name)
+        self.empty_picture.setPixmap(svg_icon("merge" if self.merge else "upload", tokens["accent"], 40).pixmap(40, 40))
+
+    @staticmethod
+    def _format_label(fmt):
+        if fmt == "compress":
+            return tr("fmt_compress")
+        if fmt == "split":
+            return tr("fmt_split")
+        return fmt.upper()
 
     def _set_drag(self, active):
         if self.empty_card.property("dragActive") != active:
@@ -159,7 +215,7 @@ class FilesPage(QWidget):
         if self.notify:
             self.notify(message, level)
         elif level in ("warning", "error"):
-            QMessageBox.warning(self, LABELS[3 if self.merge else 1], message)
+            QMessageBox.warning(self, tr("nav_merge") if self.merge else tr("nav_convert"), message)
 
     def dragEnterEvent(self, event):
         if self.thread is None and dropped_paths(event):
@@ -176,25 +232,23 @@ class FilesPage(QWidget):
         event.acceptProposedAction()
 
     def choose(self):
-        filters = (
-            "PDF ve görseller (*.pdf *.png *.jpg *.jpeg *.webp *.avif *.heic *.heif *.tif *.tiff "
-            "*.bmp *.gif *.ico *.tga *.svg)" if self.merge else "Tüm dosyalar (*)"
-        )
-        paths, _ = QFileDialog.getOpenFileNames(self, "Dosya Seç", "", filters)
+        filters = tr("files_filter_merge") if self.merge else tr("all_files_filter")
+        paths, _ = QFileDialog.getOpenFileNames(self, tr("choose_files"), "", filters)
         self.add_files(paths)
 
     def add_files(self, paths):
         if self.thread is not None:
             return
         errors = []
+        tokens = get_palette_tokens()
         for value in paths:
             path = Path(value)
             try:
                 if not path.is_file():
-                    raise ValueError(f"Dosya bulunamadı: {path.name}")
+                    raise ValueError(tr("err_not_found", name=path.name))
                 category, ext = detect_category(path.name)
                 if self.merge and category not in ("PDF", "Görsel"):
-                    raise ValueError(f"{path.name} bir PDF veya görsel olmalı.")
+                    raise ValueError(tr("err_merge_type", name=path.name))
             except ValueError as exc:
                 errors.append(str(exc))
                 continue
@@ -209,12 +263,12 @@ class FilesPage(QWidget):
             row.setContentsMargins(10, 0, 10, 0)
             row.setSpacing(10)
             check = QCheckBox()
-            check.setAccessibleName(f"{path.name} dosyasını işaretle")
+            check.setAccessibleName(tr("mark_file_accessible", name=path.name))
             check.toggled.connect(self.sync_marks)
             row.addWidget(check)
 
             symbol = label("")
-            symbol.setPixmap(svg_icon("file", "#94A3B8", 18).pixmap(18, 18))
+            symbol.setPixmap(svg_icon("file", tokens["icon_muted"], 18).pixmap(18, 18))
             row.addWidget(symbol)
 
             name = label(path.name)
@@ -226,10 +280,9 @@ class FilesPage(QWidget):
             if not self.merge:
                 row.addWidget(label(ext.upper(), "kbd"))
                 formats = QComboBox()
-                formats.setAccessibleName(f"{path.name} çıktı biçimi")
+                formats.setAccessibleName(tr("format_file_accessible", name=path.name))
                 for fmt in targets_for(path.name):
-                    title = {"compress": "PDF sıkıştır", "split": "Sayfaları ayır"}.get(fmt, fmt.upper())
-                    formats.addItem(title, fmt)
+                    formats.addItem(self._format_label(fmt), fmt)
                 formats.currentIndexChanged.connect(lambda i, f=formats, it=item: it.setData(Qt.UserRole + 1, f.itemData(i)))
                 item.setData(Qt.UserRole + 1, formats.currentData())
                 row.addWidget(formats)
@@ -254,7 +307,12 @@ class FilesPage(QWidget):
         count = self.list.count()
         checked = sum(box.isChecked() for box in self.checks())
         self.remove_button.setEnabled(checked > 0)
-        self.status.setText(f"{count} dosya · {checked} işaretli" if checked else (f"{count} dosya" if count else ""))
+        if checked:
+            self.status.setText(tr("status_files_checked", count=count, checked=checked))
+        elif count:
+            self.status.setText(tr("status_files", count=count))
+        else:
+            self.status.setText("")
 
     def mark_rows(self, action):
         if self.thread:
@@ -294,13 +352,13 @@ class FilesPage(QWidget):
         if not items or self.thread:
             return
         if self.merge:
-            value, _ = QFileDialog.getSaveFileName(self, "Birleştirilmiş PDF'i Kaydet", "Birleştirilmiş.pdf", "PDF (*.pdf)")
+            value, _ = QFileDialog.getSaveFileName(self, tr("dialog_save_merged"), tr("default_merged_name"), "PDF (*.pdf)")
             if not value:
                 return
             source_paths = [it.data(Qt.UserRole) for it in items]
             jobs = [dict(action="assemble", sources=source_paths, destination=value)]
         else:
-            value = QFileDialog.getExistingDirectory(self, "Çıktı Klasörünü Seç", str(self.last_folder or ""))
+            value = QFileDialog.getExistingDirectory(self, tr("dialog_output_dir"), str(self.last_folder or ""))
             if not value:
                 return
             jobs = [
@@ -322,16 +380,17 @@ class FilesPage(QWidget):
 
     def update_progress(self, index, name):
         self.progress.setValue(index)
-        self.status.setText(f"İşleniyor · {name}")
+        self.status.setText(tr("status_processing", name=name))
 
     def show_result(self, outputs, errors):
-        self.status.setText(
-            f"{len(outputs)} dosya kaydedildi." + (f" {len(errors)} işlem tamamlanamadı." if errors else "")
-        )
+        msg = tr("status_saved", count=len(outputs))
+        if errors:
+            msg += tr("status_failed_suffix", errors=len(errors))
+        self.status.setText(msg)
         self.reveal.setVisible(bool(outputs))
         if outputs:
             self.completed.emit(outputs, "merge" if self.merge else "convert")
-            self._toast(f"{len(outputs)} dosya başarıyla kaydedildi.", "success")
+            self._toast(tr("toast_saved_multi", count=len(outputs)), "success")
         if errors:
             self._toast(errors[0][:240], "error")
 

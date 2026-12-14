@@ -1,3 +1,4 @@
+import json
 import os
 import struct
 import tempfile
@@ -16,20 +17,25 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QLabel, QMessageBox
 
 from studio.chrome import RecentStore
+from studio.config_manager import ConfigManager
 from studio.window import Window, application
 
 
 class DesktopChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = application()
+        cls.app = application(theme_name="dark", language="tr")
         QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.window = Window(recent_store=RecentStore(self.root / "recent.json"))
+        self.config_path = self.root / "ayarlar.json"
+        self.window = Window(
+            recent_store=RecentStore(self.root / "recent.json"),
+            config_manager=ConfigManager(self.config_path),
+        )
         self.window.show()
         self.app.processEvents()
         self.addCleanup(self.close_window)
@@ -830,6 +836,83 @@ class DesktopChecks(unittest.TestCase):
         finally:
             with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
                 editor.close_document()
+
+    def test_settings_theme_language_and_persistence(self):
+        w = self.window
+        # 1. Varsayılan değerlerle (dark, tr) açılış
+        self.assertEqual(w.config.theme, "dark")
+        self.assertEqual(w.config.language, "tr")
+        self.assertIn("#0F1115", self.app.styleSheet())
+        self.assertEqual(w.buttons[0].text(), "Ana Sayfa")
+        self.assertEqual(w.buttons[4].text(), "Ayarlar")
+        self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8")), {"theme": "dark", "language": "tr"})
+
+        # 2. Ayarlar sekmesine geç ve canlı tema geçişi yap (dark -> light -> dark)
+        w.navigate(4)
+        self.assertEqual(w.stack.currentIndex(), 4)
+        w.settings.light_btn.click()
+        self.app.processEvents()
+        self.assertEqual(w.config.theme, "light")
+        self.assertIn("#F6F8FA", self.app.styleSheet())
+        self.assertIn("#E6EBF1", self.app.styleSheet())
+        self.assertTrue(w.settings.light_btn.isChecked())
+        self.assertFalse(w.settings.dark_btn.isChecked())
+
+        # Aydınlık temada PDF Stüdyosu beyaz kağıt ve render çıktısı bozulmamalı
+        sample_pdf = self.root / "tema_test.pdf"
+        with fitz.open() as doc:
+            doc.new_page(width=300, height=400).insert_text((40, 60), "TEMA TEST")
+            doc.save(sample_pdf)
+        w.navigate(2)
+        w.editor.load(str(sample_pdf))
+        self.app.processEvents()
+        paper_items = [it for it in w.editor.scene.items() if hasattr(it, "brush") and it.brush().color() == Qt.white]
+        self.assertTrue(paper_items)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+            w.editor.close_document()
+
+        # 3. Canlı dil geçişi (tr -> en -> tr)
+        w.navigate(4)
+        w.settings.en_btn.click()
+        self.app.processEvents()
+        self.assertEqual(w.config.language, "en")
+        self.assertEqual(w.buttons[0].text(), "Home")
+        self.assertEqual(w.buttons[1].text(), "Universal Converter")
+        self.assertEqual(w.buttons[2].text(), "Edit PDF")
+        self.assertEqual(w.buttons[3].text(), "Merge && Reorder PDF")
+        self.assertEqual(w.buttons[4].text(), "Settings")
+        self.assertEqual(w.settings.appearance_heading.text(), "Appearance")
+        self.assertEqual(w.settings.language_heading.text(), "Language")
+        self.assertEqual(w.editor.apply_button.text(), "Apply Text")
+
+        # 4. Yeni pencere örneğinde son ayarların (light, en) ayarlar.json üzerinden korunduğunu doğrula
+        w2 = Window(
+            recent_store=RecentStore(self.root / "recent.json"),
+            config_manager=ConfigManager(self.config_path),
+        )
+        try:
+            self.assertEqual(w2.config.theme, "light")
+            self.assertEqual(w2.config.language, "en")
+            self.assertEqual(w2.buttons[4].text(), "Settings")
+            self.assertIn("#F6F8FA", self.app.styleSheet())
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                w2.close()
+
+        # 5. Bozuk ayarlar.json kurtarma
+        bad_cfg_path = self.root / "bozuk_ayarlar.json"
+        bad_cfg_path.write_text("{bozuk json", encoding="utf-8")
+        repaired = ConfigManager(bad_cfg_path)
+        self.assertEqual(repaired.theme, "dark")
+        self.assertEqual(repaired.language, "tr")
+        self.assertEqual(json.loads(bad_cfg_path.read_text(encoding="utf-8")), {"theme": "dark", "language": "tr"})
+
+        # Test sonrası uygulama temasını varsayılan dark + tr konumuna döndür
+        w.settings.dark_btn.click()
+        w.settings.tr_btn.click()
+        self.app.processEvents()
+        self.assertEqual(w.buttons[4].text(), "Ayarlar")
+        self.assertIn("#0F1115", self.app.styleSheet())
 
 
 if __name__ == "__main__":

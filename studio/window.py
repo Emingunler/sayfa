@@ -1,22 +1,25 @@
-"""Ana pencere, çerçevesiz özel başlık, Bento Grid ana sayfa ve animasyonlu yan menü."""
+"""Ana pencere, çerçevesiz özel başlık, Bento Grid ana sayfa, animasyonlu yan menü ve Ayarlar."""
 from pathlib import Path
 import sys
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QLocale, QParallelAnimationGroup,
                             QPropertyAnimation, QSize, Qt, QUrl, Signal)
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QKeySequence,
-                           QPalette, QShortcut)
+from PySide6.QtGui import (QDesktopServices, QFont, QIcon, QKeySequence,
+                           QShortcut)
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QListWidget, QListWidgetItem,
                                QMainWindow, QPushButton, QSizePolicy,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from .chrome import CommandPalette, RecentStore, TitleBar, ToastManager
-from .design import (APP_NAME, COLORS, DESCRIPTIONS, LABELS, STYLE, SYMBOLS,
-                     asset_path, button, label, logo_pixmap, svg_icon)
+from .config_manager import ConfigManager
+from .design import (APP_NAME, COLORS, SYMBOLS, asset_path, button, label,
+                     logo_pixmap, nav_labels, refresh_widget_icons, svg_icon)
 from .editor import Editor
 from .files import FilesPage, dropped_paths
-from .work import JobThread
+from .i18n import set_language, tr
+from .settings import SettingsPage
+from .theme import apply_theme as apply_app_theme, get_palette_tokens
 
 ICON = asset_path("app.ico")
 
@@ -42,20 +45,21 @@ class SmartDropCard(QFrame):
         ico.setPixmap(svg_icon("upload", "#22D3EE", 38).pixmap(38, 38))
         box.addWidget(ico)
 
-        title = label("Akıllı Sürükle & Bırak", "heading")
-        title.setAlignment(Qt.AlignCenter)
-        box.addWidget(title)
+        self.title_lbl = label(tr("drop_title"), "heading")
+        self.title_lbl.setAlignment(Qt.AlignCenter)
+        box.addWidget(self.title_lbl)
 
-        hint = label(
-            "PDF bırakırsanız doğrudan PDF Düzenle açılır; diğer dosyalarda Evrensel Dönüştürücü başlar.",
-            "hint",
-            True,
-        )
-        hint.setAlignment(Qt.AlignCenter)
-        box.addWidget(hint)
+        self.hint_lbl = label(tr("drop_hint"), "hint", True)
+        self.hint_lbl.setAlignment(Qt.AlignCenter)
+        box.addWidget(self.hint_lbl)
 
-        self.pick_button = button("Dosya Seç", self.choose_callback, "primary", icon_name="plus")
+        self.pick_button = button(tr("choose_files"), self.choose_callback, "primary", icon_name="plus")
         box.addWidget(self.pick_button, 0, Qt.AlignHCenter)
+
+    def retranslate_ui(self):
+        self.title_lbl.setText(tr("drop_title"))
+        self.hint_lbl.setText(tr("drop_hint"))
+        self.pick_button.setText(tr("choose_files"))
 
     def _set_drag(self, active):
         if self.property("dragActive") != active:
@@ -100,7 +104,8 @@ class Home(QWidget):
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         title_col.addWidget(label(APP_NAME, "heroTitle"))
-        title_col.addWidget(label("Belgeler, görseller, tablolar ve PDF düzenleme için tek çalışma alanı.", "hint", True))
+        self.hero_sub = label(tr("hero_subtitle"), "hint", True)
+        title_col.addWidget(self.hero_sub)
         hero.addLayout(title_col, 1)
         outer.addLayout(hero)
 
@@ -112,17 +117,18 @@ class Home(QWidget):
         self.drop_card.files_dropped.connect(self.smart_dropped.emit)
         grid.addWidget(self.drop_card, 0, 0, 3, 1)
 
-        cards = [
-            (2, "edit", "PDF Düzenle", DESCRIPTIONS[1]),
-            (1, "convert", "Evrensel Dönüştürücü", DESCRIPTIONS[0]),
-            (3, "merge", "PDF Birleştir & Sırala", DESCRIPTIONS[2]),
+        self._card_specs = [
+            (2, "edit", "nav_edit", "desc_edit"),
+            (1, "convert", "nav_convert", "desc_convert"),
+            (3, "merge", "nav_merge", "desc_merge"),
         ]
         self.quick_buttons = {}
-        for row_idx, (target_index, key, title_text, desc_text) in enumerate(cards):
+        self._card_labels = {}
+        for row_idx, (target_index, key, title_key, desc_key) in enumerate(self._card_specs):
             tile = QPushButton()
             tile.setObjectName("bentoCard")
             tile.setCursor(Qt.PointingHandCursor)
-            tile.setAccessibleName(title_text)
+            tile.setAccessibleName(tr(title_key))
             tile.setMinimumHeight(88)
             tile.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             tile.clicked.connect(lambda checked=False, n=target_index: navigate(n))
@@ -141,8 +147,10 @@ class Home(QWidget):
 
             texts = QVBoxLayout()
             texts.setSpacing(2)
-            texts.addWidget(label(title_text, "heading"))
-            texts.addWidget(label(desc_text, "hint", True))
+            t_lbl = label(tr(title_key), "heading")
+            d_lbl = label(tr(desc_key), "hint", True)
+            texts.addWidget(t_lbl)
+            texts.addWidget(d_lbl)
             inner.addLayout(texts, 1)
 
             arrow = label("")
@@ -151,6 +159,7 @@ class Home(QWidget):
 
             grid.addWidget(tile, row_idx, 1)
             self.quick_buttons[target_index] = tile
+            self._card_labels[target_index] = (tile, t_lbl, d_lbl, title_key, desc_key)
 
         grid.setColumnStretch(0, 6)
         grid.setColumnStretch(1, 5)
@@ -162,14 +171,15 @@ class Home(QWidget):
         recent_box.setContentsMargins(16, 14, 16, 14)
         recent_box.setSpacing(8)
         recent_header = QHBoxLayout()
-        clock_icon = label("")
-        clock_icon.setPixmap(svg_icon("clock", "#94A3B8", 16).pixmap(16, 16))
-        recent_header.addWidget(clock_icon)
-        recent_header.addWidget(label("Son İşlemler", "heading"))
+        self.clock_icon = label("")
+        self.clock_icon.setPixmap(svg_icon("clock", "#94A3B8", 16).pixmap(16, 16))
+        recent_header.addWidget(self.clock_icon)
+        self.recent_title_lbl = label(tr("recents_title"), "heading")
+        recent_header.addWidget(self.recent_title_lbl)
         recent_header.addStretch()
         recent_box.addLayout(recent_header)
 
-        self.recent_empty = label("Henüz kayıtlı işlem yok. Bir dosya düzenlediğinizde veya dönüştürdüğünüzde burada görünür.", "hint", True)
+        self.recent_empty = label(tr("recents_empty"), "hint", True)
         recent_box.addWidget(self.recent_empty)
 
         self.recent_list = QListWidget()
@@ -180,6 +190,22 @@ class Home(QWidget):
         recent_box.addWidget(self.recent_list)
         outer.addWidget(recent_card, 1)
 
+    def retranslate_ui(self):
+        self.hero_sub.setText(tr("hero_subtitle"))
+        self.drop_card.retranslate_ui()
+        for tile, t_lbl, d_lbl, title_key, desc_key in self._card_labels.values():
+            title_text = tr(title_key)
+            tile.setAccessibleName(title_text)
+            t_lbl.setText(title_text)
+            d_lbl.setText(tr(desc_key))
+        self.recent_title_lbl.setText(tr("recents_title"))
+        self.recent_empty.setText(tr("recents_empty"))
+
+    def apply_theme(self, theme_name=None):
+        refresh_widget_icons(self, theme_name)
+        tokens = get_palette_tokens(theme_name)
+        self.clock_icon.setPixmap(svg_icon("clock", tokens["icon_muted"], 16).pixmap(16, 16))
+
     def _emit_recent(self, item):
         entry = item.data(Qt.UserRole)
         if isinstance(entry, dict):
@@ -189,12 +215,13 @@ class Home(QWidget):
         self.recent_list.clear()
         self.recent_empty.setVisible(not entries)
         self.recent_list.setVisible(bool(entries))
+        tokens = get_palette_tokens()
         for entry in entries:
             name = entry.get("name", "")
             action = entry.get("action", "")
             stamp = entry.get("timestamp", "")
             text = f"{name}   ·   {action}" + (f"   ({stamp})" if stamp else "")
-            item = QListWidgetItem(svg_icon("file", "#A5B4FC", 16), text)
+            item = QListWidgetItem(svg_icon("file", tokens["accent"], 16), text)
             item.setData(Qt.UserRole, entry)
             item.setToolTip(entry.get("path", ""))
             item.setSizeHint(QSize(0, 34))
@@ -202,8 +229,11 @@ class Home(QWidget):
 
 
 class Window(QMainWindow):
-    def __init__(self, recent_store=None):
+    def __init__(self, recent_store=None, config_manager=None):
         super().__init__()
+        self.config = config_manager or ConfigManager()
+        set_language(self.config.language)
+
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(ICON)))
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint | Qt.WindowMinMaxButtonsHint)
@@ -240,11 +270,10 @@ class Window(QMainWindow):
         nav.setContentsMargins(10, 14, 10, 14)
         nav.setSpacing(6)
 
-        self.brand = label("Çalışma Alanı", "hint")
-        self.toggle = button("", self.collapse)
-        self.toggle.setIcon(svg_icon("rail", "#CBD5E1", 17))
-        self.toggle.setAccessibleName("Yan menüyü daralt veya genişlet")
-        self.toggle.setToolTip("Yan menüyü daralt veya genişlet (Ctrl+B)")
+        self.brand = label(tr("workspace"), "hint")
+        self.toggle = button("", self.collapse, icon_name="rail")
+        self.toggle.setAccessibleName(tr("collapse_accessible"))
+        self.toggle.setToolTip(tr("collapse_tip"))
         self.toggle.setFixedSize(34, 32)
         self.toggle.setStyleSheet("padding: 3px;")
         brandrow = QHBoxLayout()
@@ -254,16 +283,26 @@ class Window(QMainWindow):
         nav.addSpacing(8)
 
         self.buttons = []
-        for index, name in enumerate(LABELS):
-            item = button(name, lambda checked=False, n=index: self.navigate(n), "nav")
+        labels = nav_labels()
+        for index in range(4):
+            name = labels[index]
+            item = button(name, lambda checked=False, n=index: self.navigate(n), "nav", icon_name=SYMBOLS[index])
             item.setCheckable(True)
             item.setAccessibleName(name)
             item.setToolTip(name)
-            item.setIcon(svg_icon(SYMBOLS[index], "#CBD5E1", 18))
             item.setIconSize(QSize(18, 18))
             nav.addWidget(item)
             self.buttons.append(item)
         nav.addStretch()
+
+        # Sol menü en altında Ayarlar / Settings sekmesi
+        settings_btn = button(labels[4], lambda checked=False: self.navigate(4), "nav", icon_name=SYMBOLS[4])
+        settings_btn.setCheckable(True)
+        settings_btn.setAccessibleName(labels[4])
+        settings_btn.setToolTip(labels[4])
+        settings_btn.setIconSize(QSize(18, 18))
+        nav.addWidget(settings_btn)
+        self.buttons.append(settings_btn)
 
         self.toast = ToastManager(frame)
 
@@ -276,12 +315,15 @@ class Window(QMainWindow):
         self.convert = FilesPage(notify=self.notify)
         self.editor = Editor(notify=self.notify)
         self.merge = FilesPage(True, notify=self.notify)
+        self.settings = SettingsPage(self.config.theme, self.config.language)
 
         self.convert.completed.connect(self.record_outputs)
         self.merge.completed.connect(self.record_outputs)
         self.editor.saved.connect(self.record_editor_save)
+        self.settings.theme_selected.connect(self.apply_theme)
+        self.settings.language_selected.connect(self.apply_language)
 
-        for page in (self.home, self.convert, self.editor, self.merge):
+        for page in (self.home, self.convert, self.editor, self.merge, self.settings):
             self.stack.addWidget(page)
 
         self.expanded = True
@@ -297,18 +339,67 @@ class Window(QMainWindow):
 
         frame.installEventFilter(self)
 
+        # Açılışta kayıtlı tema ve dili anında uygula
+        self.apply_theme(self.config.theme, persist=False)
+        self.apply_language(self.config.language, persist=False)
+
+    def apply_theme(self, theme_name: str, persist: bool = True) -> None:
+        if persist:
+            theme_name = self.config.set_theme(theme_name)
+        app = QApplication.instance()
+        apply_app_theme(app, theme_name)
+        self.title_bar.apply_theme(theme_name)
+        self.home.apply_theme(theme_name)
+        self.convert.apply_theme(theme_name)
+        self.editor.apply_theme(theme_name)
+        self.merge.apply_theme(theme_name)
+        self.settings.sync_state(theme_name, self.config.language)
+        refresh_widget_icons(self.rail, theme_name)
+        if app is not None:
+            for widget in app.topLevelWidgets():
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+                widget.update()
+
+    def apply_language(self, lang: str, persist: bool = True) -> None:
+        if persist:
+            lang = self.config.set_language(lang)
+        set_language(lang)
+        if lang == "en":
+            QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
+        else:
+            QLocale.setDefault(QLocale(QLocale.Turkish, QLocale.Turkey))
+        self.retranslate_ui()
+        self.settings.sync_state(self.config.theme, lang)
+
+    def retranslate_ui(self) -> None:
+        self.brand.setText(tr("workspace"))
+        self.toggle.setAccessibleName(tr("collapse_accessible"))
+        self.toggle.setToolTip(tr("collapse_tip"))
+        labels = nav_labels()
+        for item, title in zip(self.buttons, labels):
+            item.setAccessibleName(title)
+            item.setToolTip(title)
+            item.setText(title.replace("&", "&&") if self.expanded else "")
+        self.title_bar.retranslate_ui()
+        self.home.retranslate_ui()
+        self.convert.retranslate_ui()
+        self.editor.retranslate_ui()
+        self.merge.retranslate_ui()
+        self.settings.retranslate_ui()
+
     def notify(self, message, level="info"):
         self.toast.show(message, level)
 
     def record_outputs(self, outputs, kind):
-        action = "PDF Birleştirildi" if kind == "merge" else "Dönüştürüldü"
+        action = tr("action_merged") if kind == "merge" else tr("action_converted")
         entries = self.recents.load()
         for out in outputs[:3]:
             entries = self.recents.add(out, action, kind)
         self.home.set_recents(entries)
 
     def record_editor_save(self, path):
-        entries = self.recents.add(path, "PDF Düzenlendi", "pdf")
+        entries = self.recents.add(path, tr("action_pdf_edited"), "pdf")
         self.home.set_recents(entries)
 
     def open_recent(self, entry):
@@ -319,17 +410,17 @@ class Window(QMainWindow):
         elif target.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(target if target.is_dir() else target.parent)))
         else:
-            self.notify(f"Dosya artık konumunda bulunamıyor: {target.name}", "warning")
+            self.notify(tr("recent_missing", name=target.name), "warning")
 
     def choose_smart(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Dosya Seç", "", "Tüm dosyalar (*)")
+        paths, _ = QFileDialog.getOpenFileNames(self, tr("choose_files"), "", tr("all_files_filter"))
         if paths:
             self.handle_smart_drop(paths)
 
     def handle_smart_drop(self, paths):
         valid = [str(Path(p)) for p in paths if Path(p).is_file()]
         if not valid:
-            self.notify("Geçerli bir dosya bulunamadı.", "warning")
+            self.notify(tr("invalid_file"), "warning")
             return
         if len(valid) == 1 and Path(valid[0]).suffix.lower() == ".pdf":
             self.navigate(2)
@@ -340,35 +431,37 @@ class Window(QMainWindow):
 
     def build_palette_commands(self):
         commands = [
-            {"title": "Ana Sayfa", "subtitle": "Bento çalışma alanı", "icon": "home",
-             "keywords": "home baslangic", "callback": lambda: self.navigate(0)},
-            {"title": "Evrensel Dönüştürücü", "subtitle": "Belge, görsel, tablo, medya", "icon": "convert",
+            {"title": tr("nav_home"), "subtitle": tr("cmd_home_sub"), "icon": "home",
+             "keywords": "home baslangic ana sayfa", "callback": lambda: self.navigate(0)},
+            {"title": tr("nav_convert"), "subtitle": tr("cmd_convert_sub"), "icon": "convert",
              "keywords": "donustur convert", "callback": lambda: self.navigate(1)},
-            {"title": "PDF Düzenle", "subtitle": "Figma tarzı PDF stüdyosu", "icon": "edit",
+            {"title": tr("nav_edit"), "subtitle": tr("cmd_edit_sub"), "icon": "edit",
              "keywords": "pdf edit duzenle", "callback": lambda: self.navigate(2)},
-            {"title": "PDF Birleştir & Sırala", "subtitle": "Çoklu PDF ve görsel birleştir", "icon": "merge",
+            {"title": tr("nav_merge"), "subtitle": tr("cmd_merge_sub"), "icon": "merge",
              "keywords": "birlestir merge", "callback": lambda: self.navigate(3)},
-            {"title": "PDF Aç", "subtitle": "Düzenlemek için PDF seç", "icon": "folder",
+            {"title": tr("cmd_settings"), "subtitle": tr("cmd_settings_sub"), "icon": "settings",
+             "keywords": "ayarlar settings theme language tema dil", "callback": lambda: self.navigate(4)},
+            {"title": tr("cmd_open_pdf"), "subtitle": tr("cmd_open_pdf_sub"), "icon": "folder",
              "keywords": "open pdf ac", "callback": lambda: (self.navigate(2), self.editor.choose())},
-            {"title": "Dönüştürmek İçin Dosya Ekle", "subtitle": "Evrensel dönüştürücüye dosya seç", "icon": "plus",
+            {"title": tr("cmd_add_convert"), "subtitle": tr("cmd_add_convert_sub"), "icon": "plus",
              "keywords": "dosya ekle convert", "callback": lambda: (self.navigate(1), self.convert.choose())},
-            {"title": "Birleştirmek İçin Dosya Ekle", "subtitle": "Birleştirme listesine dosya seç", "icon": "plus",
+            {"title": tr("cmd_add_merge"), "subtitle": tr("cmd_add_merge_sub"), "icon": "plus",
              "keywords": "birlestir ekle", "callback": lambda: (self.navigate(3), self.merge.choose())},
-            {"title": "Yan Menüyü Daralt / Genişlet", "subtitle": "Ctrl+B", "icon": "rail",
+            {"title": tr("cmd_collapse"), "subtitle": "Ctrl+B", "icon": "rail",
              "keywords": "menu sidebar daralt", "callback": self.collapse},
-            {"title": f"{APP_NAME} Hakkında", "subtitle": "Uygulama bilgileri", "icon": "info",
+            {"title": tr("cmd_about"), "subtitle": tr("cmd_about_sub"), "icon": "info",
              "keywords": "hakkinda about sayfa", "callback": self.open_about},
         ]
         if self.editor.model is not None:
             commands.append({
-                "title": "Açık PDF'i Farklı Kaydet",
+                "title": tr("cmd_save_pdf"),
                 "subtitle": self.editor.model.path.name,
                 "icon": "save",
                 "keywords": "kaydet save",
                 "callback": self.editor.save,
             })
             commands.append({
-                "title": "Açık PDF'i Kapat",
+                "title": tr("cmd_close_pdf"),
                 "subtitle": self.editor.model.path.name,
                 "icon": "close",
                 "keywords": "kapat kaldir close",
@@ -376,7 +469,7 @@ class Window(QMainWindow):
             })
         for entry in self.recents.load():
             commands.append({
-                "title": f"Son: {entry.get('name', '')}",
+                "title": tr("cmd_recent_prefix", name=entry.get("name", "")),
                 "subtitle": entry.get("action", ""),
                 "icon": "clock",
                 "keywords": entry.get("path", ""),
@@ -394,7 +487,7 @@ class Window(QMainWindow):
     def create_about_dialog(self):
         dialog = QDialog(self)
         dialog.setObjectName("paletteDialog")
-        dialog.setWindowTitle(f"{APP_NAME} Hakkında")
+        dialog.setWindowTitle(tr("about_title"))
         dialog.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         dialog.setModal(True)
         dialog.setFixedWidth(360)
@@ -412,11 +505,11 @@ class Window(QMainWindow):
         title.setAlignment(Qt.AlignCenter)
         box.addWidget(title)
 
-        desc = label("PDF düzenleme, birleştirme ve belge dönüştürme uygulaması.", "hint", True)
+        desc = label(tr("about_desc"), "hint", True)
         desc.setAlignment(Qt.AlignCenter)
         box.addWidget(desc)
 
-        close_btn = button("Kapat", dialog.accept, "primary")
+        close_btn = button(tr("close"), dialog.accept, "primary")
         box.addWidget(close_btn, 0, Qt.AlignHCenter)
         return dialog
 
@@ -428,7 +521,7 @@ class Window(QMainWindow):
         index = self.stack.currentIndex()
         if index == 0:
             self.choose_smart()
-        else:
+        elif index in (1, 2, 3):
             self.stack.currentWidget().choose()
 
     def save_current(self):
@@ -439,7 +532,7 @@ class Window(QMainWindow):
         self.expanded = not self.expanded
         target = 224 if self.expanded else 64
         self.brand.setVisible(self.expanded)
-        for item, title in zip(self.buttons, LABELS):
+        for item, title in zip(self.buttons, nav_labels()):
             item.setText(title.replace("&", "&&") if self.expanded else "")
         if self._rail_anim is not None:
             self._rail_anim.stop()
@@ -490,7 +583,7 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         if self.convert.thread or self.merge.thread:
-            self.notify("Dosya işlemi sürüyor. Tamamlandığında pencereyi kapatabilirsiniz.", "warning")
+            self.notify(tr("busy_close_warning"), "warning")
             event.ignore()
         elif not self.editor.can_leave():
             event.ignore()
@@ -501,27 +594,21 @@ class Window(QMainWindow):
             event.accept()
 
 
-def application():
+def application(theme_name=None, language=None):
     app = QApplication.instance() or QApplication(sys.argv)
+    cfg = ConfigManager()
+    active_theme = theme_name or cfg.theme
+    active_lang = language or cfg.language
+    set_language(active_lang)
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(QIcon(str(ICON)))
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
-    palette = app.palette()
-    for role, color in (
-        (QPalette.Window, "#0B0D12"),
-        (QPalette.WindowText, "#E2E8F0"),
-        (QPalette.Base, "#111520"),
-        (QPalette.Text, "#E2E8F0"),
-        (QPalette.Button, "#151924"),
-        (QPalette.ButtonText, "#E2E8F0"),
-        (QPalette.Highlight, "#6366F1"),
-        (QPalette.HighlightedText, "#FFFFFF"),
-    ):
-        palette.setColor(role, QColor(color))
-    app.setPalette(palette)
-    app.setStyleSheet(STYLE)
-    QLocale.setDefault(QLocale(QLocale.Turkish, QLocale.Turkey))
+    apply_app_theme(app, active_theme)
+    if active_lang == "en":
+        QLocale.setDefault(QLocale(QLocale.English, QLocale.UnitedStates))
+    else:
+        QLocale.setDefault(QLocale(QLocale.Turkish, QLocale.Turkey))
     return app
 
 

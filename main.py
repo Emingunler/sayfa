@@ -36,20 +36,41 @@ def self_test(report_path):
 
         from converters.jobs import assemble
         from studio.chrome import RecentStore
+        from studio.config_manager import ConfigManager
         from studio.window import Window, application
 
-        app = application()
+        app = application(theme_name="dark", language="tr")
         QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
 
         with tempfile.TemporaryDirectory(prefix="Sayfa-selftest-") as work:
             root = Path(work)
-            window = Window(recent_store=RecentStore(root / "recent.json"))
+            cfg_path = root / "ayarlar.json"
+            window = Window(
+                recent_store=RecentStore(root / "recent.json"),
+                config_manager=ConfigManager(cfg_path),
+            )
             window.show()
             app.processEvents()
             try:
                 assert window.windowTitle() == "Sayfa"
                 assert not window.windowIcon().isNull()
                 checks.append("window_init")
+
+                # Ayarlar sekmesi: tema & dil canli gecisi ve kalicilik
+                window.navigate(4)
+                window.settings.light_btn.click()
+                window.settings.en_btn.click()
+                app.processEvents()
+                assert "#F6F8FA" in app.styleSheet()
+                assert window.buttons[4].text() == "Settings"
+                saved_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                assert saved_cfg == {"theme": "light", "language": "en"}
+                window.settings.dark_btn.click()
+                window.settings.tr_btn.click()
+                app.processEvents()
+                assert "#0F1115" in app.styleSheet()
+                assert window.buttons[4].text() == "Ayarlar"
+                checks.append("settings_theme_language")
 
                 source_pdf = root / "ornek.pdf"
                 with fitz.open() as doc:

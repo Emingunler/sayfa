@@ -1,21 +1,36 @@
-"""Obsidyen tema, SVG ikon motoru ve paylaşılan arayüz bileşenleri."""
+"""Obsidyen/Aydınlık tema uyumlu SVG ikon motoru ve paylaşılan arayüz bileşenleri."""
 from functools import lru_cache
 from pathlib import Path
 import sys
 
 from PySide6.QtCore import QByteArray, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QLabel, QPushButton, QToolButton, QVBoxLayout
+from PySide6.QtWidgets import QAbstractButton, QLabel, QPushButton, QToolButton, QVBoxLayout
+
+from .i18n import tr
+from .theme import build_stylesheet, get_palette_tokens
 
 APP_NAME = "Sayfa"
-LABELS = ["Ana Sayfa", "Evrensel Dönüştürücü", "PDF Düzenle", "PDF Birleştir & Sırala"]
-SYMBOLS = ["home", "convert", "edit", "merge"]
+SYMBOLS = ["home", "convert", "edit", "merge", "settings"]
 COLORS = {"convert": "#22D3EE", "edit": "#818CF8", "merge": "#34D399"}
+
+
+def nav_labels():
+    return [
+        tr("nav_home"),
+        tr("nav_convert"),
+        tr("nav_edit"),
+        tr("nav_merge"),
+        tr("nav_settings"),
+    ]
+
+
+LABELS = nav_labels()
 DESCRIPTIONS = [
-    "Belgeleri, görselleri, tabloları ve medyayı tek tıkla dönüştürün.",
-    "Metinleri düzenleyin, fotoğraf ve çizim ekleyin veya kaldırın.",
-    "PDF ve görselleri sürükleyip sıralayarak tek belgede birleştirin.",
+    tr("desc_convert"),
+    tr("desc_edit"),
+    tr("desc_merge"),
 ]
 
 _SVG_PATHS = {
@@ -61,348 +76,13 @@ _SVG_PATHS = {
     "info": '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".8" fill="{c}" stroke="none"/>',
     "warning": '<path d="M12 3.5 21 19.5H3Z"/><path d="M12 10v4.5"/><circle cx="12" cy="17" r=".8" fill="{c}" stroke="none"/>',
     "error": '<circle cx="12" cy="12" r="8.5"/><path d="m9 9 6 6"/><path d="m15 9-6 6"/>',
+    "settings": '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
+    "moon": '<path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11Z"/>',
+    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+    "globe": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/>',
 }
 
-STYLE = """
-* {
-    font-family: 'Segoe UI';
-    font-size: 10pt;
-    color: #E2E8F0;
-}
-QWidget#windowFrame {
-    background: #0B0D12;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-}
-QMainWindow, QWidget#surface, QStackedWidget {
-    background: #0B0D12;
-}
-QFrame#titleBar {
-    background: #0F121A;
-    border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-QFrame#rail {
-    background: #0F121A;
-    border: none;
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
-}
-QFrame#panel, QFrame#bentoCard {
-    background: #151924;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 14px;
-}
-QFrame#dropCard {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #151924, stop:1 #111625);
-    border: 1px dashed rgba(129, 140, 248, 0.35);
-    border-radius: 16px;
-}
-QFrame#dropCard[dragActive="true"] {
-    background: rgba(99, 102, 241, 0.14);
-    border: 1.5px solid #22D3EE;
-}
-QFrame#floatingPill {
-    background: rgba(15, 18, 26, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 22px;
-}
-QFrame#drawPropBar {
-    background: rgba(15, 18, 26, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
-}
-QPushButton#swatchBtn {
-    background: #151924;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 8px;
-    padding: 3px 8px;
-    font-size: 9pt;
-    color: #E2E8F0;
-}
-QPushButton#swatchBtn:hover {
-    background: #1C2130;
-    border-color: rgba(255, 255, 255, 0.25);
-}
-QFrame#pillDivider {
-    background: rgba(255, 255, 255, 0.10);
-    max-width: 1px;
-    min-width: 1px;
-    margin: 6px 2px;
-}
-QFrame#toastCard {
-    background: #151924;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 12px;
-}
-QFrame#toastCard[level="success"] {
-    border-left: 3px solid #22D3EE;
-}
-QFrame#toastCard[level="warning"] {
-    border-left: 3px solid #F59E0B;
-}
-QFrame#toastCard[level="error"] {
-    border-left: 3px solid #EF4444;
-}
-QFrame#toastCard[level="info"] {
-    border-left: 3px solid #6366F1;
-}
-QDialog#paletteDialog {
-    background: #111520;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
-}
-QLabel {
-    background: transparent;
-}
-QLabel#title {
-    font-size: 20pt;
-    font-weight: 600;
-    color: #F8FAFC;
-}
-QLabel#heroTitle {
-    font-size: 24pt;
-    font-weight: 700;
-    color: #F8FAFC;
-}
-QLabel#brand {
-    font-size: 12pt;
-    font-weight: 700;
-    color: #F8FAFC;
-}
-QLabel#heading {
-    font-size: 11.5pt;
-    font-weight: 600;
-    color: #F1F5F9;
-}
-QLabel#hint {
-    color: #94A3B8;
-    font-size: 9.5pt;
-}
-QLabel#badge {
-    background: rgba(99, 102, 241, 0.15);
-    color: #A5B4FC;
-    border: 1px solid rgba(99, 102, 241, 0.28);
-    border-radius: 8px;
-    padding: 3px 9px;
-    font-size: 9pt;
-    font-weight: 600;
-}
-QLabel#kbd {
-    background: rgba(255, 255, 255, 0.06);
-    color: #94A3B8;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 5px;
-    padding: 1px 6px;
-    font-size: 8.5pt;
-}
-QPushButton, QToolButton {
-    background: #151924;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 9px;
-    padding: 7px 13px;
-    color: #E2E8F0;
-}
-QPushButton:hover, QToolButton:hover {
-    background: #1C2130;
-    border-color: rgba(255, 255, 255, 0.18);
-}
-QPushButton:pressed, QToolButton:pressed {
-    background: #232A3C;
-}
-QPushButton:focus, QToolButton:focus, QComboBox:focus, QTextEdit:focus, QLineEdit:focus, QDoubleSpinBox:focus {
-    border: 1px solid #818CF8;
-}
-QPushButton#primary {
-    background: #6366F1;
-    color: #FFFFFF;
-    font-weight: 600;
-    border: 1px solid #6366F1;
-}
-QPushButton#primary:hover {
-    background: #818CF8;
-    border-color: #818CF8;
-}
-QPushButton#primary:pressed {
-    background: #4F46E5;
-}
-QPushButton#danger {
-    background: rgba(239, 68, 68, 0.12);
-    color: #FCA5A5;
-    border: 1px solid rgba(239, 68, 68, 0.28);
-}
-QPushButton#danger:hover {
-    background: rgba(239, 68, 68, 0.22);
-    border-color: rgba(239, 68, 68, 0.48);
-}
-QPushButton:disabled, QToolButton:disabled, QPushButton#primary:disabled, QPushButton#danger:disabled {
-    color: #475569;
-    background: rgba(255, 255, 255, 0.03);
-    border-color: rgba(255, 255, 255, 0.05);
-}
-QPushButton#searchTrigger {
-    background: #151924;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 9px;
-    padding: 4px 10px;
-    color: #94A3B8;
-    text-align: left;
-}
-QPushButton#searchTrigger:hover {
-    background: #191E2C;
-    border-color: rgba(99, 102, 241, 0.55);
-}
-QPushButton#winBtn, QPushButton#winCloseBtn {
-    background: transparent;
-    border: none;
-    border-radius: 7px;
-    padding: 4px;
-}
-QPushButton#winBtn:hover {
-    background: rgba(255, 255, 255, 0.08);
-}
-QPushButton#winCloseBtn:hover {
-    background: #DC2626;
-}
-QPushButton#nav {
-    text-align: left;
-    background: transparent;
-    border: 1px solid transparent;
-    border-left: 3px solid transparent;
-    border-radius: 9px;
-    padding: 9px 10px;
-    color: #94A3B8;
-    font-weight: 500;
-}
-QPushButton#nav:hover {
-    background: rgba(255, 255, 255, 0.04);
-    color: #E2E8F0;
-}
-QPushButton#nav:checked {
-    background: rgba(99, 102, 241, 0.14);
-    border: 1px solid rgba(99, 102, 241, 0.20);
-    border-left: 3px solid #6366F1;
-    color: #F8FAFC;
-    font-weight: 600;
-}
-QPushButton#bentoCard {
-    text-align: left;
-    background: #151924;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 14px;
-    padding: 0px;
-}
-QPushButton#bentoCard:hover, QPushButton#bentoCard:focus {
-    background: #1A2030;
-    border-color: rgba(129, 140, 248, 0.45);
-}
-QToolButton#pillTool {
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 15px;
-    padding: 5px 9px;
-    color: #CBD5E1;
-}
-QToolButton#pillTool:hover {
-    background: rgba(255, 255, 255, 0.08);
-}
-QToolButton#pillTool:checked {
-    background: #6366F1;
-    border-color: #818CF8;
-    color: #FFFFFF;
-}
-QListWidget, QGraphicsView, QTextEdit, QComboBox, QDoubleSpinBox, QLineEdit {
-    background: #111520;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 9px;
-    padding: 6px;
-    selection-background-color: rgba(99, 102, 241, 0.35);
-}
-QListWidget::item {
-    padding: 6px;
-    border-radius: 7px;
-}
-QListWidget::item:hover {
-    background: rgba(255, 255, 255, 0.04);
-}
-QListWidget::item:selected {
-    background: rgba(99, 102, 241, 0.18);
-    border: 1px solid rgba(99, 102, 241, 0.35);
-}
-QComboBox QAbstractItemView {
-    background: #151924;
-    color: #E2E8F0;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    selection-background-color: rgba(99, 102, 241, 0.30);
-}
-QComboBox {
-    padding: 6px 10px;
-    min-width: 80px;
-}
-QScrollArea {
-    border: none;
-    background: transparent;
-}
-QScrollBar:vertical {
-    width: 8px;
-    background: transparent;
-}
-QScrollBar::handle:vertical {
-    background: rgba(148, 163, 184, 0.28);
-    min-height: 28px;
-    border-radius: 4px;
-}
-QScrollBar::handle:vertical:hover {
-    background: rgba(148, 163, 184, 0.45);
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0;
-}
-QScrollBar:horizontal {
-    height: 8px;
-    background: transparent;
-}
-QScrollBar::handle:horizontal {
-    background: rgba(148, 163, 184, 0.28);
-    min-width: 28px;
-    border-radius: 4px;
-}
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
-    width: 0;
-}
-QToolTip {
-    color: #F8FAFC;
-    background: #1E2434;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 6px;
-    padding: 5px 8px;
-}
-QProgressBar {
-    border: 0;
-    background: rgba(255, 255, 255, 0.06);
-    max-height: 5px;
-    border-radius: 2px;
-}
-QProgressBar::chunk {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:1 #22D3EE);
-    border-radius: 2px;
-}
-QMenu {
-    background: #151924;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 10px;
-    padding: 4px;
-}
-QMenu::item {
-    padding: 6px 14px;
-    border-radius: 6px;
-}
-QMenu::item:selected {
-    background: rgba(99, 102, 241, 0.25);
-}
-QSplitter::handle {
-    background: rgba(255, 255, 255, 0.06);
-    width: 1px;
-}
-"""
+STYLE = build_stylesheet("dark")
 
 
 def asset_path(name):
@@ -452,12 +132,18 @@ def label(text, role="", wrap=False):
     return widget
 
 
-def button(text, callback, role="", icon_name=None, icon_color="#CBD5E1"):
+def button(text, callback, role="", icon_name=None, icon_color=None):
     widget = QPushButton(text.replace("&", "&&"))
     widget.setObjectName(role)
     widget.setCursor(Qt.PointingHandCursor)
     if icon_name:
-        widget.setIcon(svg_icon(icon_name, "#FFFFFF" if role == "primary" else icon_color, 16))
+        tokens = get_palette_tokens()
+        color = "#FFFFFF" if role == "primary" else (icon_color or tokens["icon"])
+        widget.setProperty("_icon_name", icon_name)
+        widget.setProperty("_icon_size", 16)
+        widget.setProperty("_icon_fixed", icon_color is not None or role == "primary")
+        widget.setProperty("_icon_color", color)
+        widget.setIcon(svg_icon(icon_name, color, 16))
         widget.setIconSize(QSize(16, 16))
     widget.clicked.connect(callback)
     return widget
@@ -470,11 +156,28 @@ def tool_button(icon_name, tooltip, callback, checkable=False, role="pillTool"):
     widget.setAccessibleName(tooltip)
     widget.setCheckable(checkable)
     widget.setCursor(Qt.PointingHandCursor)
-    widget.setIcon(svg_icon(icon_name, "#E2E8F0", 17))
+    tokens = get_palette_tokens()
+    widget.setProperty("_icon_name", icon_name)
+    widget.setProperty("_icon_size", 17)
+    widget.setProperty("_icon_fixed", False)
+    widget.setIcon(svg_icon(icon_name, tokens["icon_tool"], 17))
     widget.setIconSize(QSize(17, 17))
     widget.setFixedSize(32, 32)
     widget.clicked.connect(callback)
     return widget
+
+
+def refresh_widget_icons(root, theme_name=None):
+    tokens = get_palette_tokens(theme_name)
+    for btn in root.findChildren(QAbstractButton):
+        icon_name = btn.property("_icon_name")
+        if not icon_name:
+            continue
+        if btn.property("_icon_fixed"):
+            continue
+        size = int(btn.property("_icon_size") or 16)
+        color = tokens["icon_tool"] if isinstance(btn, QToolButton) else tokens["icon"]
+        btn.setIcon(svg_icon(icon_name, color, size))
 
 
 def page_layout(page, title, subtitle):
@@ -482,7 +185,11 @@ def page_layout(page, title, subtitle):
     layout = QVBoxLayout(page)
     layout.setContentsMargins(26, 20, 26, 20)
     layout.setSpacing(12)
-    layout.addWidget(label(title, "title"))
-    layout.addWidget(label(subtitle, "hint", True))
+    title_lbl = label(title, "title")
+    subtitle_lbl = label(subtitle, "hint", True)
+    page._page_title_label = title_lbl
+    page._page_subtitle_label = subtitle_lbl
+    layout.addWidget(title_lbl)
+    layout.addWidget(subtitle_lbl)
     layout.addSpacing(4)
     return layout
