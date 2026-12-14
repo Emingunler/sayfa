@@ -93,9 +93,9 @@ class SettingsPage(QWidget):
         layout.addWidget(lang_card)
 
         # 3. Güncellemeler Kartı
-        update_card = QFrame()
-        update_card.setObjectName("panel")
-        upd_box = QVBoxLayout(update_card)
+        self.update_card = QFrame()
+        self.update_card.setObjectName("panel")
+        upd_box = QVBoxLayout(self.update_card)
         upd_box.setContentsMargins(18, 16, 18, 16)
         upd_box.setSpacing(10)
 
@@ -118,7 +118,6 @@ class SettingsPage(QWidget):
         upd_actions.addWidget(self.check_updates_btn)
         self.update_now_btn = button(tr("update_now_short"), self.update_now_requested.emit, "primary", icon_name="download")
         self.update_now_btn.setEnabled(False)
-        self.update_now_btn.hide()
         upd_actions.addWidget(self.update_now_btn)
         upd_actions.addStretch()
         upd_box.addLayout(upd_actions)
@@ -129,7 +128,7 @@ class SettingsPage(QWidget):
         self.update_progress.hide()
         upd_box.addWidget(self.update_progress)
 
-        layout.addWidget(update_card)
+        layout.addWidget(self.update_card)
 
         layout.addStretch()
         self.sync_state(initial_theme, initial_language)
@@ -166,10 +165,9 @@ class SettingsPage(QWidget):
         if available_version:
             self.update_now_btn.setText(tr("update_now_btn", version=available_version))
             self.update_now_btn.setEnabled(progress is None)
-            self.update_now_btn.show()
         else:
+            self.update_now_btn.setText(tr("update_now_short"))
             self.update_now_btn.setEnabled(False)
-            self.update_now_btn.hide()
 
         if progress is not None:
             self.update_progress.setValue(max(0, min(100, int(progress))))

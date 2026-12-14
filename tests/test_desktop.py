@@ -1149,17 +1149,39 @@ class DesktopChecks(unittest.TestCase):
         from studio.updater import UpdateCheckerThread, fetch_latest_release, is_newer_version
         from studio.version import APP_VERSION
 
-        self.assertEqual(APP_VERSION, "1.0.0")
-        self.assertTrue(is_newer_version("1.1.0", "1.0.0"))
+        self.assertEqual(APP_VERSION, "1.1.0")
+        self.assertTrue(is_newer_version("1.2.0", "1.1.0"))
         self.assertTrue(is_newer_version("v1.10.0", "1.2.0"))
-        self.assertFalse(is_newer_version("v1.0.0", "1.0.0"))
-        self.assertFalse(is_newer_version("0.9.9", "1.0.0"))
+        self.assertFalse(is_newer_version("v1.1.0", "1.1.0"))
+        self.assertFalse(is_newer_version("1.0.0", "1.1.0"))
+
+        # Ayarlar sekmesindeki Güncellemeler kartı her zaman görünür olmalı
+        w = self.window
+        w.navigate(4)
+        self.app.processEvents()
+        self.assertTrue(w.settings.update_card.isVisible())
+        self.assertTrue(w.settings.updates_heading.isVisible())
+        self.assertEqual(w.settings.updates_heading.text(), "Güncellemeler")
+        self.assertTrue(w.settings.version_lbl.isVisible())
+        self.assertIn("1.1.0", w.settings.version_lbl.text())
+        self.assertTrue(w.settings.check_updates_btn.isVisible())
+        self.assertTrue(w.settings.check_updates_btn.isEnabled())
+        self.assertEqual(w.settings.check_updates_btn.text(), "Güncellemeleri Denetle")
+        self.assertTrue(w.settings.update_now_btn.isVisible())
+        self.assertFalse(w.settings.update_now_btn.isEnabled())
+
+        # Durum mesajları (Güncel / Çevrimdışı / Yeni Sürüm / İndirme İlerlemesi)
+        w._on_up_to_date(silent=False)
+        self.assertTrue(w.settings.update_status_lbl.isVisible())
+        self.assertEqual(w.settings.update_status_lbl.text(), "Sürümünüz güncel.")
+
+        w._on_update_check_failed(silent=False)
+        self.assertIn("İnternet bağlantısı", w.settings.update_status_lbl.text())
 
         # Çevrimdışı / hatalı URL sessizce None dönmeli, hata fırlatmamalı
         bad_url = "http://127.0.0.1:1/nonexistent"
         self.assertIsNone(fetch_latest_release(api_url=bad_url, timeout=0.5))
 
-        w = self.window
         w.check_for_updates(silent=True, api_url=bad_url)
         deadline = time.monotonic() + 5
         while w._update_checker is not None and time.monotonic() < deadline:
@@ -1167,7 +1189,7 @@ class DesktopChecks(unittest.TestCase):
         self.assertIsNone(w._update_checker)
         self.assertFalse(w.update_banner.isVisible())
 
-        # Yeni sürüm bildirimi geldiğinde üst şerit ve Ayarlar butonu açılmalı; TR/EN & Dark/Light güncellenmeli
+        # Yeni sürüm bildirimi geldiğinde üst şerit ve Ayarlar butonu açılmalı; ilerleme çubuğu çalışmalı
         w._on_update_available({
             "tag_name": "v1.2.0",
             "version": "1.2.0",
@@ -1176,8 +1198,15 @@ class DesktopChecks(unittest.TestCase):
         })
         self.assertTrue(w.update_banner.isVisible())
         self.assertIn("1.2.0", w.update_banner_lbl.text())
+        self.assertIn("Yeni sürüm mevcut: v1.2.0", w.settings.update_status_lbl.text())
         self.assertTrue(w.settings.update_now_btn.isEnabled())
         self.assertIn("1.2.0", w.settings.update_now_btn.text())
+
+        w.settings.set_update_state("update_downloading", available_version="1.2.0", progress=45, pct=45)
+        self.assertTrue(w.settings.update_progress.isVisible())
+        self.assertEqual(w.settings.update_progress.value(), 45)
+        w.settings.set_update_state("update_available_text", available_version="1.2.0", version="1.2.0")
+        self.assertFalse(w.settings.update_progress.isVisible())
 
         w.apply_language("en", persist=False)
         w.apply_theme("light", persist=False)
@@ -1187,6 +1216,7 @@ class DesktopChecks(unittest.TestCase):
         self.assertEqual(w.convert.download_button.text(), "Download")
         self.assertEqual(w.convert.save_as_button.text(), "Save As")
         self.assertEqual(w.settings.check_updates_btn.text(), "Check for Updates")
+        self.assertIn("1.1.0", w.settings.version_lbl.text())
         self.assertIn("Update Now", w.settings.update_now_btn.text())
         self.assertIn("1.2.0", w.update_banner_lbl.text())
 

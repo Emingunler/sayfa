@@ -3,22 +3,38 @@
   <h1>Sayfa</h1>
   <p><strong>Çevrimdışı Masaüstü PDF Düzenleyici &amp; Çoklu Dosya Dönüştürücü</strong><br />
   <em>Offline Desktop PDF Editor &amp; Multi-Format File Converter for Windows</em></p>
+  <p>
+    <a href="https://github.com/Emingunler/sayfa/releases/latest">
+      <img src="https://img.shields.io/badge/S%C3%BCr%C3%BCm-v1.1.0-2563EB?style=for-the-badge" alt="Sayfa v1.1.0" />
+    </a>
+    <a href="https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe">
+      <img src="https://img.shields.io/badge/%C4%B0ndir-Sayfa.exe-06B6D4?style=for-the-badge" alt="Sayfa.exe İndir" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-1E293B?style=for-the-badge" alt="Windows" />
+    <img src="https://img.shields.io/badge/%C3%87evrimd%C4%B1%C5%9F%C4%B1-Tam%20Yerel-10B981?style=for-the-badge" alt="Offline" />
+  </p>
 </div>
 
 ---
 
-## İndirme ve Kurulum
+## İndir ve Güncelle (Download & Update)
 
 ### Tek Tıkla İndir (Kurulumsuz Windows `.exe`)
 
 Doğrudan indirip kurulum yapmadan çalıştırın:
 
-- **[Sayfa.exe İndir (Son Sürüm)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)**
+- **[Sayfa.exe İndir (Son Sürüm v1.1.0)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)**
 - Doğrudan bağlantı: `https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe`
 
-### Tek Komutla Otomatik Kurulum (PowerShell)
+### Uygulama İçi Tek Tıkla Güncelleme
 
-Kaynak koddan sanal ortam (`.venv`) ile kurmak ve Masaüstüne **Sayfa** kısayolu eklemek için PowerShell'de çalıştırın:
+Mevcut `Sayfa` sürümünüzü yeniden dosya aramadan uygulama içinden güncelleyebilirsiniz:
+- Sol menüden **Ayarlar > Güncellemeler > Güncellemeleri Denetle** (*Settings > Updates > Check for Updates*) yolunu izleyin.
+- Yeni sürüm bulunduğunda **Şimdi Güncelle** (*Update Now*) butonuna tıklayarak `.exe` sürümünü tek tıkla yenileyin.
+
+### Tek Komutla Otomatik Kurulum ve Güncelleme (PowerShell)
+
+Kaynak koddan sanal ortam (`.venv`) ile kurmak, mevcut kurulumu güncellemek ve Masaüstüne **Sayfa** kısayolu eklemek için PowerShell'de çalıştırın:
 
 ```powershell
 irm https://raw.githubusercontent.com/Emingunler/sayfa/main/kur.ps1 | iex
@@ -29,11 +45,14 @@ irm https://raw.githubusercontent.com/Emingunler/sayfa/main/kur.ps1 | iex
 ## Öne Çıkan Özellikler
 
 - **PDF Stüdyosu**
-  - **Gerçek Metin Düzenleme ve Silme:** Vektör ve taranmış (OCR) PDF belgelerinde metin satırlarını doğrudan seçip düzenleme veya kaldırma.
+  - **Span Bazlı Gerçek Metin Düzenleme ve Zengin Metin Blokları:** Aynı satır/kutu içindeki farklı renkli, farklı puntolu veya kalın/italik parçaları (`span`) bozmadan tek tek veya çift tıklayarak çoklu stil (`Rich Text`) blok halinde düzenleme ve silme.
+  - **Akıllı Sistem Fontu Eşleştirme & Otomatik Sığdırma:** Belgedeki font stilini, puntosunu ve rengini otomatik algılama; dar alanlarda Türkçe karakter destekli otomatik punto küçültme.
   - **Görsel ve Çizim Kaldırma:** Gömülü fotoğrafları ve vektör çizimleri üzerine gelindiğinde kesikli seçim çerçevesiyle vurgulama; metne zarar vermeden `Delete` ile kaldırma.
   - **Bölge Temizle:** Taranmış veya düzleştirilmiş PDF'lerdeki leke, çizgi ve izleri çevresindeki baskın arka plan rengiyle kapatarak temizleme.
   - **Görsel ve Şekil Ekleme:** `.png`, `.jpg`, `.jpeg`, `.webp` görsellerini sürüklenip orantılı boyutlandırılabilen canlı çerçeveyle yerleştirme; çizgi, dikdörtgen/çerçeve ve ok çizme (`Shift` kilitleme, renk, `1–10 pt` kalınlık, düz/kesikli ve dolgu seçenekleri).
-  - **Sayfa Yönetimi ve Geçmiş:** Sayfa döndürme, sıralama, silme, beyaz kapatıcı, vurgulama, filigran ve tüm adımlar için `Ctrl+Z` / `Ctrl+Y` geçmişi.
+  - **Hızlı İndirme, Farklı Kaydet ve Sayfa Yönetimi:** İşlem sonrası tek tıkla `İndirilenler` klasörüne **İndir** veya **Farklı Kaydet**, sayfa döndürme/sıralama/silme ve `Ctrl+Z` / `Ctrl+Y` geçmişi.
+- **Karanlık/Aydınlık Tema, TR/EN Dil ve Tek Tıkla Güncelleme**
+  - **Ayarlar** sekmesinden anlık Karanlık/Aydınlık mod, Türkçe/English dil geçişi ve GitHub Releases üzerinden tek tıkla güncelleme denetimi.
 - **PDF Birleştir & Sırala**
   - Çoklu PDF ve görselleri sürükle-bırak ile sıralayarak tek PDF dosyasında birleştirme.
 - **Evrensel Dosya Dönüştürücü**
@@ -85,7 +104,8 @@ Temiz `.venv` ortamından `dist/Sayfa.exe` paketini oluşturmak için (isteğe b
 
 **Sayfa** is an offline, ad-free Windows desktop PDF editor and multi-format file converter built with **PySide6** and **PyMuPDF**.
 
-- **PDF Studio:** Edit or delete real PDF text (including scanned OCR PDFs), detect and remove embedded images and vector drawings without affecting text, clean scanned regions with background-matched patching, insert draggable/resizable images (`.png`, `.jpg`, `.jpeg`, `.webp`), and draw lines, rectangles, and arrows with full `Ctrl+Z` / `Ctrl+Y` undo history.
+- **PDF Studio:** Span-level PDF text editing and multi-style rich-text block editing preserving individual colors/fonts/sizes, exact Windows font matching & Auto-Fit, embedded image/drawing removal without affecting text, background-matched region cleaning, draggable/resizable image insertion, shapes/arrows, Download & Save As, and full `Ctrl+Z` / `Ctrl+Y` undo history.
+- **Settings & One-Click Updates:** Instant Dark/Light theme switching, Turkish/English localization, and built-in GitHub Releases updater under **Settings > Check for Updates**.
 - **PDF Merge & Reorder:** Combine multiple PDFs and images into a single document via drag-and-drop ordering.
 - **Universal File Converter:** Local offline conversion across documents, images (including HEIC/AVIF/SVG), spreadsheets/tabular data (Excel, CSV, Parquet, JSON, YAML, TOML), archives, and audio/video formats.
-- **Download:** [Latest Windows Release (`Sayfa.exe`)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)
+- **Download & Update:** [Latest Windows Release (`Sayfa.exe` v1.1.0)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)
