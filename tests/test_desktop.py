@@ -1149,11 +1149,11 @@ class DesktopChecks(unittest.TestCase):
         from studio.updater import UpdateCheckerThread, fetch_latest_release, is_newer_version
         from studio.version import APP_VERSION
 
-        self.assertEqual(APP_VERSION, "1.1.0")
-        self.assertTrue(is_newer_version("1.2.0", "1.1.0"))
+        self.assertEqual(APP_VERSION, "1.1.1")
+        self.assertTrue(is_newer_version("1.2.0", "1.1.1"))
         self.assertTrue(is_newer_version("v1.10.0", "1.2.0"))
-        self.assertFalse(is_newer_version("v1.1.0", "1.1.0"))
-        self.assertFalse(is_newer_version("1.0.0", "1.1.0"))
+        self.assertFalse(is_newer_version("v1.1.1", "1.1.1"))
+        self.assertFalse(is_newer_version("1.1.0", "1.1.1"))
 
         # Ayarlar sekmesindeki Güncellemeler kartı her zaman görünür olmalı
         w = self.window
@@ -1163,7 +1163,7 @@ class DesktopChecks(unittest.TestCase):
         self.assertTrue(w.settings.updates_heading.isVisible())
         self.assertEqual(w.settings.updates_heading.text(), "Güncellemeler")
         self.assertTrue(w.settings.version_lbl.isVisible())
-        self.assertIn("1.1.0", w.settings.version_lbl.text())
+        self.assertIn("1.1.1", w.settings.version_lbl.text())
         self.assertTrue(w.settings.check_updates_btn.isVisible())
         self.assertTrue(w.settings.check_updates_btn.isEnabled())
         self.assertEqual(w.settings.check_updates_btn.text(), "Güncellemeleri Denetle")
@@ -1216,7 +1216,7 @@ class DesktopChecks(unittest.TestCase):
         self.assertEqual(w.convert.download_button.text(), "Download")
         self.assertEqual(w.convert.save_as_button.text(), "Save As")
         self.assertEqual(w.settings.check_updates_btn.text(), "Check for Updates")
-        self.assertIn("1.1.0", w.settings.version_lbl.text())
+        self.assertIn("1.1.1", w.settings.version_lbl.text())
         self.assertIn("Update Now", w.settings.update_now_btn.text())
         self.assertIn("1.2.0", w.update_banner_lbl.text())
 
@@ -1569,6 +1569,129 @@ class DesktopChecks(unittest.TestCase):
         finally:
             with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
                 editor.close_document()
+
+    def test_visible_download_and_save_as_real_downloads_zero_dialog(self):
+        from uuid import uuid4
+
+        w = self.window
+        real_downloads = Path.home() / "Downloads"
+        created_files = []
+
+        def cleanup_downloads():
+            for p in created_files:
+                Path(p).unlink(missing_ok=True)
+
+        self.addCleanup(cleanup_downloads)
+
+        # 1. PDF Stüdyosu: İndir ve Farklı Kaydet görünür olmalı
+        w.navigate(2)
+        self.app.processEvents()
+        self.assertTrue(w.editor.download_button.isVisible())
+        self.assertTrue(w.editor.save_button.isVisible())
+        self.assertEqual(w.editor.download_button.text(), "İndir")
+        self.assertEqual(w.editor.save_button.text(), "Farklı Kaydet")
+
+        # 2. Evrensel Dönüştürücü: İndir ve Farklı Kaydet işlem öncesi bile görünür olmalı
+        w.navigate(1)
+        self.app.processEvents()
+        self.assertTrue(w.convert.download_button.isVisible())
+        self.assertTrue(w.convert.save_as_button.isVisible())
+        self.assertEqual(w.convert.download_button.text(), "İndir")
+        self.assertEqual(w.convert.save_as_button.text(), "Farklı Kaydet")
+
+        # 3. PDF Birleştir & Sırala: İndir ve Farklı Kaydet görünür olmalı
+        w.navigate(3)
+        self.app.processEvents()
+        self.assertTrue(w.merge.download_button.isVisible())
+        self.assertTrue(w.merge.save_as_button.isVisible())
+        self.assertEqual(w.merge.download_button.text(), "İndir")
+        self.assertEqual(w.merge.save_as_button.text(), "Farklı Kaydet")
+
+        # 4. Gerçek Downloads klasörüne diyalog açmadan indirme + (1)/(2) numaralandırma
+        tag = uuid4().hex[:8]
+        sample_pdf = self.root / f"sayfa_test_{tag}.pdf"
+        with fitz.open() as doc:
+            doc.new_page(width=400, height=500).insert_text((40, 60), "Gerçek İndirilenler Testi")
+            doc.save(sample_pdf)
+
+        sample_png = self.root / f"sayfa_conv_{tag}.png"
+        Image.new("RGB", (32, 32), "#2563EB").save(sample_png)
+
+        with patch.object(QFileDialog, "getSaveFileName", side_effect=AssertionError("İndir QFileDialog açmamalı!")), \
+             patch.object(QFileDialog, "getExistingDirectory", side_effect=AssertionError("İndir QFileDialog açmamalı!")):
+
+            # PDF Stüdyosu gerçek Downloads klasörüne 3 ardışık indirme
+            w.navigate(2)
+            try:
+                w.editor.load(str(sample_pdf))
+                self.app.processEvents()
+                self.assertEqual(w.editor.downloads_dir, real_downloads)
+
+                d1 = w.editor.quick_download()
+                d2 = w.editor.quick_download()
+                d3 = w.editor.quick_download()
+                created_files.extend([d1, d2, d3])
+
+                self.assertEqual(Path(d1), real_downloads / f"sayfa_test_{tag}_duzenlenmis.pdf")
+                self.assertEqual(Path(d2), real_downloads / f"sayfa_test_{tag}_duzenlenmis (1).pdf")
+                self.assertEqual(Path(d3), real_downloads / f"sayfa_test_{tag}_duzenlenmis (2).pdf")
+                for p in (d1, d2, d3):
+                    self.assertTrue(Path(p).is_file())
+                self.assertIn("İndirilenler klasörüne kaydedildi", w.editor.status.text())
+            finally:
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                    w.editor.close_document()
+
+            # Evrensel Dönüştürücü: doğrudan İndir butonuna tıklayınca diyalogsuz Downloads'a yazar
+            w.navigate(1)
+            w.convert.add_files([str(sample_png)])
+            self.assertEqual(w.convert.downloads_dir, real_downloads)
+            self.assertTrue(w.convert.download_button.isEnabled())
+            QTest.mouseClick(w.convert.download_button, Qt.LeftButton)
+            self.wait_for(w.convert)
+
+            conv_1 = real_downloads / f"sayfa_conv_{tag}.jpg"
+            created_files.append(conv_1)
+            self.assertTrue(conv_1.is_file())
+            self.assertIn("İndirilenler klasörüne kaydedildi", w.convert.status.text())
+
+            # İkinci indirmede üzerine yazmayıp (1) üretir
+            conv_2_list = w.convert.download_outputs()
+            self.assertEqual(len(conv_2_list), 1)
+            created_files.append(conv_2_list[0])
+            self.assertEqual(Path(conv_2_list[0]), real_downloads / f"sayfa_conv_{tag} (1).jpg")
+            self.assertTrue(Path(conv_2_list[0]).is_file())
+
+            # PDF Birleştir: doğrudan İndir butonuna tıklayınca diyalogsuz çıktı üretir
+            merge_dl_dir = self.root / "MergeDownloads"
+            w.navigate(3)
+            w.merge.downloads_dir = merge_dl_dir
+            w.merge.add_files([str(sample_png), str(conv_1)])
+            self.assertTrue(w.merge.download_button.isEnabled())
+            QTest.mouseClick(w.merge.download_button, Qt.LeftButton)
+            self.wait_for(w.merge)
+            self.assertTrue((merge_dl_dir / "Birleştirilmiş.pdf").is_file())
+
+        # TR/EN dil geçişi ve Dark/Light tema her 3 ekranda buton metinlerini güncellemeli
+        w.apply_language("en", persist=False)
+        w.apply_theme("light", persist=False)
+        self.app.processEvents()
+        self.assertEqual(w.editor.download_button.text(), "Download")
+        self.assertEqual(w.editor.save_button.text(), "Save As")
+        self.assertEqual(w.convert.download_button.text(), "Download")
+        self.assertEqual(w.convert.save_as_button.text(), "Save As")
+        self.assertEqual(w.merge.download_button.text(), "Download")
+        self.assertEqual(w.merge.save_as_button.text(), "Save As")
+
+        w.apply_language("tr", persist=False)
+        w.apply_theme("dark", persist=False)
+        self.app.processEvents()
+        self.assertEqual(w.editor.download_button.text(), "İndir")
+        self.assertEqual(w.editor.save_button.text(), "Farklı Kaydet")
+        self.assertEqual(w.convert.download_button.text(), "İndir")
+        self.assertEqual(w.convert.save_as_button.text(), "Farklı Kaydet")
+        self.assertEqual(w.merge.download_button.text(), "İndir")
+        self.assertEqual(w.merge.save_as_button.text(), "Farklı Kaydet")
 
 
 if __name__ == "__main__":

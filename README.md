@@ -5,7 +5,7 @@
   <em>Offline Desktop PDF Editor &amp; Multi-Format File Converter for Windows</em></p>
   <p>
     <a href="https://github.com/Emingunler/sayfa/releases/latest">
-      <img src="https://img.shields.io/badge/S%C3%BCr%C3%BCm-v1.1.0-2563EB?style=for-the-badge" alt="Sayfa v1.1.0" />
+      <img src="https://img.shields.io/badge/S%C3%BCr%C3%BCm-v1.1.1-2563EB?style=for-the-badge" alt="Sayfa v1.1.1" />
     </a>
     <a href="https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe">
       <img src="https://img.shields.io/badge/%C4%B0ndir-Sayfa.exe-06B6D4?style=for-the-badge" alt="Sayfa.exe İndir" />
@@ -23,7 +23,7 @@
 
 Doğrudan indirip kurulum yapmadan çalıştırın:
 
-- **[Sayfa.exe İndir (Son Sürüm v1.1.0)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)**
+- **[Sayfa.exe İndir (Son Sürüm v1.1.1)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)**
 - Doğrudan bağlantı: `https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe`
 
 ### Uygulama İçi Tek Tıkla Güncelleme
@@ -108,4 +108,4 @@ Temiz `.venv` ortamından `dist/Sayfa.exe` paketini oluşturmak için (isteğe b
 - **Settings & One-Click Updates:** Instant Dark/Light theme switching, Turkish/English localization, and built-in GitHub Releases updater under **Settings > Check for Updates**.
 - **PDF Merge & Reorder:** Combine multiple PDFs and images into a single document via drag-and-drop ordering.
 - **Universal File Converter:** Local offline conversion across documents, images (including HEIC/AVIF/SVG), spreadsheets/tabular data (Excel, CSV, Parquet, JSON, YAML, TOML), archives, and audio/video formats.
-- **Download & Update:** [Latest Windows Release (`Sayfa.exe` v1.1.0)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)
+- **Download & Update:** [Latest Windows Release (`Sayfa.exe` v1.1.1)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)

@@ -66,6 +66,8 @@ class FilesPage(QWidget):
         self.last_folder = None
         self.downloads_dir = default_downloads_dir()
         self.last_outputs = []
+        self._inputs_dirty = False
+        self._pending_mode = None
         self.setAcceptDrops(True)
 
         title = tr("nav_merge") if merge else tr("nav_convert")
@@ -158,10 +160,10 @@ class FilesPage(QWidget):
         self.status = label("", "hint", True)
         bottom.addWidget(self.status, 1)
         self.download_button = button(tr("download_btn"), self.download_outputs, "primary", icon_name="download")
-        self.download_button.hide()
+        self.download_button.setEnabled(False)
         bottom.addWidget(self.download_button)
         self.save_as_button = button(tr("save_as"), self.save_outputs_as, icon_name="save")
-        self.save_as_button.hide()
+        self.save_as_button.setEnabled(False)
         bottom.addWidget(self.save_as_button)
         self.reveal = button(tr("open_folder_btn"), self.open_folder, icon_name="folder")
         self.reveal.hide()
@@ -296,13 +298,23 @@ class FilesPage(QWidget):
                 formats.setAccessibleName(tr("format_file_accessible", name=path.name))
                 for fmt in targets_for(path.name):
                     formats.addItem(self._format_label(fmt), fmt)
-                formats.currentIndexChanged.connect(lambda i, f=formats, it=item: it.setData(Qt.UserRole + 1, f.itemData(i)))
+                formats.currentIndexChanged.connect(lambda i, f=formats, it=item: self._on_format_changed(f, it, i))
                 item.setData(Qt.UserRole + 1, formats.currentData())
                 row.addWidget(formats)
             self.list.setItemWidget(item, widget)
+            self._inputs_dirty = True
         self.sync_count()
         if errors:
             self._toast(" | ".join(errors[:2]), "warning")
+
+    def _on_format_changed(self, combo, item, index):
+        item.setData(Qt.UserRole + 1, combo.itemData(index))
+        self._inputs_dirty = True
+
+    def _sync_export_buttons(self):
+        ready = self.thread is None and (self.list.count() > 0 or bool(self.last_outputs))
+        self.download_button.setEnabled(ready)
+        self.save_as_button.setEnabled(ready)
 
     def sync_count(self):
         count = self.list.count()
@@ -310,6 +322,7 @@ class FilesPage(QWidget):
         self.tools.setVisible(count > 0)
         self.selection_bar.setVisible(count > 0)
         self.sync_marks()
+        self._sync_export_buttons()
 
     def checks(self):
         for index in range(self.list.count()):
@@ -344,6 +357,8 @@ class FilesPage(QWidget):
         marked = [i for i, box in enumerate(self.checks()) if box.isChecked()]
         for index in reversed(marked):
             self.list.takeItem(index)
+        if marked:
+            self._inputs_dirty = True
         self.sync_count()
 
     def clear_files(self):
@@ -351,8 +366,7 @@ class FilesPage(QWidget):
             return
         self.list.clear()
         self.last_outputs = []
-        self.download_button.hide()
-        self.save_as_button.hide()
+        self._inputs_dirty = True
         self.reveal.hide()
         self.sync_count()
 
@@ -363,6 +377,25 @@ class FilesPage(QWidget):
             root = self.list.rootIndex()
             self.list.model().moveRow(root, index, root, target + int(step > 0))
             self.list.setCurrentRow(target)
+            self._inputs_dirty = True
+
+    def _start_jobs(self, jobs, folder, mode="save_as"):
+        self._pending_mode = mode
+        self.last_folder = Path(folder)
+        self.last_outputs = []
+        self.reveal.hide()
+        self.list.setEnabled(False)
+        self.tools.setEnabled(False)
+        self.selection_bar.setEnabled(False)
+        self.download_button.setEnabled(False)
+        self.save_as_button.setEnabled(False)
+        self.progress.setRange(0, 0 if len(jobs) == 1 else len(jobs))
+        self.progress.show()
+        self.thread = JobThread(jobs, self)
+        self.thread.progress.connect(self.update_progress)
+        self.thread.result.connect(self.show_result)
+        self.thread.finished.connect(self.finished)
+        self.thread.start()
 
     def begin(self):
         items = [self.list.item(i) for i in range(self.list.count())]
@@ -374,6 +407,7 @@ class FilesPage(QWidget):
                 return
             source_paths = [it.data(Qt.UserRole) for it in items]
             jobs = [dict(action="assemble", sources=source_paths, destination=value)]
+            folder = Path(value).parent
         else:
             value = QFileDialog.getExistingDirectory(self, tr("dialog_output_dir"), str(self.last_folder or ""))
             if not value:
@@ -382,21 +416,8 @@ class FilesPage(QWidget):
                 dict(action="convert", sources=[it.data(Qt.UserRole)], target=it.data(Qt.UserRole + 1), destination=value)
                 for it in items
             ]
-        self.last_folder = Path(value).parent if self.merge else Path(value)
-        self.last_outputs = []
-        self.download_button.hide()
-        self.save_as_button.hide()
-        self.reveal.hide()
-        self.list.setEnabled(False)
-        self.tools.setEnabled(False)
-        self.selection_bar.setEnabled(False)
-        self.progress.setRange(0, 0 if len(jobs) == 1 else len(jobs))
-        self.progress.show()
-        self.thread = JobThread(jobs, self)
-        self.thread.progress.connect(self.update_progress)
-        self.thread.result.connect(self.show_result)
-        self.thread.finished.connect(self.finished)
-        self.thread.start()
+            folder = Path(value)
+        self._start_jobs(jobs, folder, mode="save_as")
 
     def update_progress(self, index, name):
         self.progress.setValue(index)
@@ -404,72 +425,101 @@ class FilesPage(QWidget):
 
     def show_result(self, outputs, errors):
         self.last_outputs = [str(Path(p)) for p in outputs if Path(p).is_file()]
-        msg = tr("status_saved", count=len(outputs))
-        if errors:
-            msg += tr("status_failed_suffix", errors=len(errors))
-        self.status.setText(msg)
-        has_outputs = bool(self.last_outputs)
-        self.download_button.setVisible(has_outputs)
-        self.save_as_button.setVisible(has_outputs)
-        self.reveal.setVisible(has_outputs)
+        self._inputs_dirty = False
+        mode = self._pending_mode
+        self._pending_mode = None
+        if mode == "download" and self.last_outputs and not errors:
+            if len(self.last_outputs) == 1:
+                msg = tr("saved_to_downloads", name=Path(self.last_outputs[0]).name)
+            else:
+                msg = tr("saved_multi_to_downloads", count=len(self.last_outputs))
+            self.status.setText(msg)
+            self._toast(msg, "success")
+        else:
+            msg = tr("status_saved", count=len(outputs))
+            if errors:
+                msg += tr("status_failed_suffix", errors=len(errors))
+            self.status.setText(msg)
+            if outputs:
+                self._toast(tr("toast_saved_multi", count=len(outputs)), "success")
+            if errors:
+                self._toast(errors[0][:240], "error")
+        self.reveal.setVisible(bool(self.last_outputs))
         if outputs:
             self.completed.emit(outputs, "merge" if self.merge else "convert")
-            self._toast(tr("toast_saved_multi", count=len(outputs)), "success")
-        if errors:
-            self._toast(errors[0][:240], "error")
+        self._sync_export_buttons()
 
     def download_outputs(self):
-        valid = [Path(p) for p in self.last_outputs if Path(p).is_file()]
-        if not valid:
+        if self.thread is not None:
             return []
-        saved = []
-        for src in valid:
-            dest = unique_numbered_path(self.downloads_dir, src.name)
-            shutil.copy2(src, dest)
-            saved.append(str(dest))
-        self.last_folder = self.downloads_dir
-        self.reveal.show()
-        if len(saved) == 1:
-            msg = tr("saved_to_downloads", name=Path(saved[0]).name)
-        else:
-            msg = tr("saved_multi_to_downloads", count=len(saved))
-        self.status.setText(msg)
-        self._toast(msg, "success")
-        return saved
-
-    def save_outputs_as(self):
         valid = [Path(p) for p in self.last_outputs if Path(p).is_file()]
-        if not valid:
-            return []
-        saved = []
-        if len(valid) == 1:
-            src = valid[0]
-            ext = src.suffix.lstrip(".").upper()
-            filt = f"{ext} (*{src.suffix});;{tr('all_files_filter')}" if src.suffix else tr("all_files_filter")
-            target, _ = QFileDialog.getSaveFileName(self, tr("dialog_save_file"), src.name, filt)
-            if not target:
-                return []
-            dest = Path(target)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
-            saved.append(str(dest))
-            self.last_folder = dest.parent
-            msg = tr("saved_to_path", name=dest.name)
-        else:
-            folder = QFileDialog.getExistingDirectory(self, tr("dialog_output_dir"), str(self.last_folder or ""))
-            if not folder:
-                return []
-            dest_dir = Path(folder)
+        if valid and not self._inputs_dirty:
+            saved = []
             for src in valid:
-                dest = unique_numbered_path(dest_dir, src.name)
+                dest = unique_numbered_path(self.downloads_dir, src.name)
                 shutil.copy2(src, dest)
                 saved.append(str(dest))
-            self.last_folder = dest_dir
-            msg = tr("toast_saved_multi", count=len(saved))
-        self.reveal.show()
-        self.status.setText(msg)
-        self._toast(msg, "success")
-        return saved
+            self.last_folder = self.downloads_dir
+            self.reveal.show()
+            if len(saved) == 1:
+                msg = tr("saved_to_downloads", name=Path(saved[0]).name)
+            else:
+                msg = tr("saved_multi_to_downloads", count=len(saved))
+            self.status.setText(msg)
+            self._toast(msg, "success")
+            return saved
+        if self.list.count() > 0:
+            items = [self.list.item(i) for i in range(self.list.count())]
+            dl_dir = Path(self.downloads_dir)
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            if self.merge:
+                dest = unique_numbered_path(dl_dir, tr("default_merged_name"))
+                jobs = [dict(action="assemble", sources=[it.data(Qt.UserRole) for it in items], destination=str(dest))]
+            else:
+                jobs = [
+                    dict(action="convert", sources=[it.data(Qt.UserRole)], target=it.data(Qt.UserRole + 1), destination=str(dl_dir))
+                    for it in items
+                ]
+            self._start_jobs(jobs, dl_dir, mode="download")
+        return []
+
+    def save_outputs_as(self):
+        if self.thread is not None:
+            return []
+        valid = [Path(p) for p in self.last_outputs if Path(p).is_file()]
+        if valid and not self._inputs_dirty:
+            saved = []
+            if len(valid) == 1:
+                src = valid[0]
+                ext = src.suffix.lstrip(".").upper()
+                filt = f"{ext} (*{src.suffix});;{tr('all_files_filter')}" if src.suffix else tr("all_files_filter")
+                target, _ = QFileDialog.getSaveFileName(self, tr("dialog_save_file"), src.name, filt)
+                if not target:
+                    return []
+                dest = Path(target)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+                saved.append(str(dest))
+                self.last_folder = dest.parent
+                msg = tr("saved_to_path", name=dest.name)
+            else:
+                folder = QFileDialog.getExistingDirectory(self, tr("dialog_output_dir"), str(self.last_folder or ""))
+                if not folder:
+                    return []
+                dest_dir = Path(folder)
+                for src in valid:
+                    dest = unique_numbered_path(dest_dir, src.name)
+                    shutil.copy2(src, dest)
+                    saved.append(str(dest))
+                self.last_folder = dest_dir
+                msg = tr("toast_saved_multi", count=len(saved))
+            self.reveal.show()
+            self.status.setText(msg)
+            self._toast(msg, "success")
+            return saved
+        if self.list.count() > 0:
+            self.begin()
+        return []
 
     def finished(self):
         self.thread.deleteLater()
@@ -478,6 +528,7 @@ class FilesPage(QWidget):
         self.tools.setEnabled(True)
         self.selection_bar.setEnabled(True)
         self.progress.hide()
+        self._sync_export_buttons()
 
     def open_folder(self):
         if self.last_folder:

@@ -2,6 +2,7 @@
 import html as html_lib
 import math
 from pathlib import Path
+import re
 
 import pymupdf as fitz
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
@@ -1868,11 +1869,7 @@ class Editor(QWidget):
             return False
         if self.pending() and not self.apply():
             return False
-        stem = self.model.path.stem
-        for suffix in ("_duzenlenmis", "_edited"):
-            if stem.endswith(suffix):
-                stem = stem[: -len(suffix)]
-                break
+        stem = re.sub(r"(?:_duzenlenmis|_edited)(?:\s*\(\d+\))?$", "", self.model.path.stem)
         filename = f"{stem}{tr('download_pdf_suffix')}"
         dest = unique_numbered_path(self.downloads_dir, filename)
         try:
