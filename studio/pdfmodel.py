@@ -4,6 +4,7 @@ import io
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -48,16 +49,149 @@ _FONT_MAP = {
     },
 }
 
-_BOLD_STEMS = ("arialbd", "timesbd", "calibrib", "segoeuib", "consolab", "courbd", "georgiab", "cambriab", "tahomabd")
-_ITALIC_STEMS = ("ariali", "arialbi", "timesi", "timesbi", "calibrii", "calibriz", "segoeuii", "segoeuiz", "consolai", "consolaz", "couri", "courbi", "georgiai", "georgiaz", "cambriai", "cambriaz")
+_BOLD_STEMS = ("arialbd", "timesbd", "calibrib", "segoeuib", "consolab", "courbd", "georgiab", "cambriab", "tahomabd", "verdanab", "trebucbd")
+_ITALIC_STEMS = ("ariali", "arialbi", "timesi", "timesbi", "calibrii", "calibriz", "segoeuii", "segoeuiz", "consolai", "consolaz", "couri", "courbi", "georgiai", "georgiaz", "cambriai", "cambriaz", "verdanai", "verdanaz", "trebucit", "trebucbi")
+
+_SYSTEM_FONTS_CACHE = {}
+_FONT_OBJ_CACHE = {}
+
+_STYLE_QUALIFIERS = (
+    ("bold italic", (True, True)),
+    ("bold oblique", (True, True)),
+    ("bolditalic", (True, True)),
+    ("boldoblique", (True, True)),
+    ("bold", (True, False)),
+    ("italic", (False, True)),
+    ("oblique", (False, True)),
+    ("regular", (False, False)),
+    ("normal", (False, False)),
+    ("roman", (False, False)),
+)
+
+_TRAILING_PDF_TOKENS = {
+    "regular", "normal", "roman", "book", "medium", "semibold", "demibold", "demi",
+    "bold", "extrabold", "heavy", "black", "italic", "oblique", "slanted",
+    "bolditalic", "boldoblique", "boldmt", "italicmt", "bolditalicmt", "psmt", "mt", "ps",
+}
+
+
+def _strip_subset_prefix(font_name: str = "") -> str:
+    raw = (font_name or "").strip()
+    if "+" in raw:
+        raw = raw.split("+", 1)[1]
+    return raw
+
+
+def _get_system_fonts_index(fonts_dir: Path):
+    key = str(fonts_dir)
+    cached = _SYSTEM_FONTS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    by_family = {}
+    by_stem = {}
+    if fonts_dir.is_dir():
+        for p in sorted(fonts_dir.iterdir(), key=lambda x: x.name.lower()):
+            if p.suffix.lower() != ".ttf":
+                continue
+            try:
+                fobj = fitz.Font(fontfile=str(p))
+                internal_name = (fobj.name or "").strip()
+            except Exception:
+                continue
+            if not internal_name:
+                continue
+            _FONT_OBJ_CACHE[str(p)] = fobj
+            lower_name = internal_name.lower()
+            is_bold = False
+            is_italic = False
+            display_family = internal_name
+            for token, (b_flag, i_flag) in _STYLE_QUALIFIERS:
+                suffix = " " + token
+                if lower_name.endswith(suffix):
+                    is_bold, is_italic = b_flag, i_flag
+                    display_family = internal_name[: len(internal_name) - len(suffix)].strip()
+                    break
+            fam_key = re.sub(r"[^a-z0-9]", "", display_family.lower())
+            if not fam_key:
+                continue
+            entry = by_family.setdefault(fam_key, {"display": display_family, "files": {}})
+            if (is_bold, is_italic) not in entry["files"]:
+                entry["files"][(is_bold, is_italic)] = p
+            by_stem[p.stem.lower()] = (p, display_family, is_bold, is_italic)
+    index = {"by_family": by_family, "by_stem": by_stem}
+    _SYSTEM_FONTS_CACHE[key] = index
+    return index
+
+
+def _parse_pdf_font_family_key(font_name: str, by_stem: dict, by_family: dict) -> str:
+    clean = _strip_subset_prefix(font_name)
+    if clean.lower().endswith((".ttf", ".otf")):
+        clean = Path(clean).stem
+    stem_hit = by_stem.get(clean.lower())
+    if stem_hit is not None:
+        return re.sub(r"[^a-z0-9]", "", stem_hit[1].lower())
+
+    direct_key = re.sub(r"[^a-z0-9]", "", clean.lower())
+    if direct_key in by_family:
+        return direct_key
+
+    trimmed = re.sub(r"(?:psmt|mt|ps|std|pro)$", "", clean, flags=re.IGNORECASE)
+    parts = [tok for tok in re.split(r"[-_, ]+", trimmed) if tok]
+    while len(parts) > 1 and parts[-1].lower() in _TRAILING_PDF_TOKENS:
+        parts.pop()
+    fam_key = re.sub(r"[^a-z0-9]", "", "".join(parts).lower())
+
+    aliases = {
+        "times": "timesnewroman",
+        "timesroman": "timesnewroman",
+        "timesnewromanps": "timesnewroman",
+        "courier": "couriernew",
+        "couriernewps": "couriernew",
+    }
+    fam_key = aliases.get(fam_key, fam_key)
+    return fam_key
+
+
+def _font_supports_text(path: Path, text: str) -> bool:
+    if not text:
+        return True
+    key = str(path)
+    fobj = _FONT_OBJ_CACHE.get(key)
+    if fobj is None:
+        try:
+            fobj = fitz.Font(fontfile=key)
+            _FONT_OBJ_CACHE[key] = fobj
+        except Exception:
+            return False
+    return all(fobj.has_glyph(ord(ch)) for ch in set(text) if not ch.isspace())
+
+
+def resolve_exact_system_font(font_name: str = "", bold: bool = False, italic: bool = False, text: str = ""):
+    """Sistemdeki C:\\Windows\\Fonts klasöründe birebir eşleşen TTF dosyasını ve aile adını döndürür."""
+    if not font_name:
+        return (None, None)
+    fonts_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    index = _get_system_fonts_index(fonts_dir)
+    by_family = index["by_family"]
+    by_stem = index["by_stem"]
+
+    fam_key = _parse_pdf_font_family_key(font_name, by_stem, by_family)
+    entry = by_family.get(fam_key)
+    if entry is None:
+        return (None, None)
+
+    files = entry["files"]
+    for variant in ((bool(bold), bool(italic)), (bool(bold), False), (False, bool(italic)), (False, False)):
+        path = files.get(variant)
+        if path is not None and path.is_file() and _font_supports_text(path, text):
+            return (path, entry["display"])
+    return (None, None)
 
 
 def detect_font_style(font_name: str = "", flags: int = 0) -> dict:
     """PyMuPDF flags ve font adından Türkçe destekli aile, kalın ve italik bilgisini çıkarır."""
-    raw = (font_name or "").strip()
-    lower = raw.lower()
-    if "+" in lower:
-        lower = lower.split("+", 1)[1]
+    clean = _strip_subset_prefix(font_name)
+    lower = clean.lower()
     stem = Path(lower).stem
 
     bold = bool(flags & 16) or any(
@@ -66,13 +200,13 @@ def detect_font_style(font_name: str = "", flags: int = 0) -> dict:
 
     italic = bool(flags & 2) or any(
         tok in lower for tok in ("italic", "oblique", "slanted")
-    ) or stem in _ITALIC_STEMS or stem.endswith("bi") or stem in ("segoeuiz", "calibriz", "consolaz", "georgiaz", "cambriaz")
+    ) or stem in _ITALIC_STEMS or stem.endswith("bi") or stem in ("segoeuiz", "calibriz", "consolaz", "georgiaz", "cambriaz", "verdanaz", "trebucbi", "trebucit")
 
     is_mono = bool(flags & 8) or any(
         tok in lower for tok in ("consola", "courier", "cour", "mono", "code", "menlo", "fira")
     )
     is_serif = bool(flags & 4) or any(
-        tok in lower for tok in ("times", "serif", "georgia", "cambria", "garamond", "palatino", "minion")
+        tok in lower for tok in ("times", "serif", "georgia", "cambria", "garamond", "palatino", "minion", "antiqua")
     )
 
     if is_mono:
@@ -86,16 +220,32 @@ def detect_font_style(font_name: str = "", flags: int = 0) -> dict:
     else:
         family = "Segoe UI"
 
-    return {"family": family, "bold": bold, "italic": italic}
+    exact_path, exact_family = resolve_exact_system_font(clean, bold=bold, italic=italic)
+    return {
+        "family": family,
+        "bold": bold,
+        "italic": italic,
+        "exact_family": exact_family,
+        "exact_path": str(exact_path) if exact_path else None,
+    }
 
 
-def _pick_font(flags=0, font_name="", family=None, bold=None, italic=None):
+def _pick_font(flags=0, font_name="", family=None, bold=None, italic=None, text=""):
     detected = detect_font_style(font_name, flags)
-    chosen_family = family if family in _FONT_MAP else detected["family"]
     is_bold = detected["bold"] if bold is None else bool(bold)
     is_italic = detected["italic"] if italic is None else bool(italic)
-
     fonts_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+
+    if family:
+        exact_path, _ = resolve_exact_system_font(family, bold=is_bold, italic=is_italic, text=text)
+        if exact_path is not None:
+            return exact_path
+    elif font_name:
+        exact_path, _ = resolve_exact_system_font(font_name, bold=is_bold, italic=is_italic, text=text)
+        if exact_path is not None:
+            return exact_path
+
+    chosen_family = family if family in _FONT_MAP else detected["family"]
     family_files = _FONT_MAP.get(chosen_family, _FONT_MAP["Segoe UI"])
     candidates = [
         family_files.get((is_bold, is_italic)),
@@ -107,6 +257,12 @@ def _pick_font(flags=0, font_name="", family=None, bold=None, italic=None):
         "calibri.ttf",
         "tahoma.ttf",
     ]
+    for name in candidates:
+        if not name:
+            continue
+        path = fonts_dir / name
+        if path.is_file() and _font_supports_text(path, text):
+            return path
     for name in candidates:
         if not name:
             continue
@@ -185,10 +341,10 @@ class PdfModel:
         flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
         blocks = page.get_text("dict", flags=flags).get("blocks", [])
         result = []
-        for block in blocks:
+        for block_no, block in enumerate(blocks):
             if block.get("type") != 0:
                 continue
-            for line in block.get("lines", []):
+            for line_no, line in enumerate(block.get("lines", [])):
                 spans = [s for s in line.get("spans", []) if s.get("text", "")]
                 text = "".join(s["text"] for s in spans)
                 if not text.strip():
@@ -196,6 +352,7 @@ class PdfModel:
                 non_space = [s for s in spans if s["text"].strip()] or spans
                 dominant = max(non_space, key=lambda s: len(s["text"].strip()))
                 result.append({
+                    "kind": "line",
                     "text": text,
                     "bbox": tuple(line["bbox"]),
                     "size": float(dominant["size"]),
@@ -204,8 +361,11 @@ class PdfModel:
                     "origin": tuple(dominant.get("origin", (line["bbox"][0], line["bbox"][3]))),
                     "font": dominant.get("font", ""),
                     "direction": tuple(line.get("dir", (1.0, 0.0))),
+                    "block_no": block_no,
+                    "line_no": line_no,
                     "spans": [
                         {
+                            "kind": "span",
                             "text": s["text"],
                             "bbox": tuple(s["bbox"]),
                             "size": float(s["size"]),
@@ -213,8 +373,12 @@ class PdfModel:
                             "flags": int(s.get("flags", 0)),
                             "origin": tuple(s.get("origin", (s["bbox"][0], s["bbox"][3]))),
                             "font": s.get("font", ""),
+                            "direction": tuple(line.get("dir", (1.0, 0.0))),
+                            "block_no": block_no,
+                            "line_no": line_no,
+                            "span_no": span_no,
                         }
-                        for s in spans
+                        for span_no, s in enumerate(spans)
                     ],
                 })
         return result
@@ -222,36 +386,130 @@ class PdfModel:
     def spans(self, index):
         return self.lines(index)
 
+    def text_spans(self, index):
+        """Return unrotated individual style spans extracted via page.get_text('dict')."""
+        page = self.doc[index]
+        flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+        blocks = page.get_text("dict", flags=flags).get("blocks", [])
+        result = []
+        for block_no, block in enumerate(blocks):
+            if block.get("type") != 0:
+                continue
+            for line_no, line in enumerate(block.get("lines", [])):
+                direction = tuple(line.get("dir", (1.0, 0.0)))
+                for span_no, s in enumerate(line.get("spans", [])):
+                    if not s.get("text", "").strip():
+                        continue
+                    result.append({
+                        "kind": "span",
+                        "text": s["text"],
+                        "bbox": tuple(s["bbox"]),
+                        "origin": tuple(s.get("origin", (s["bbox"][0], s["bbox"][3]))),
+                        "size": float(s["size"]),
+                        "color": int(s["color"]),
+                        "flags": int(s.get("flags", 0)),
+                        "font": s.get("font", ""),
+                        "direction": direction,
+                        "block_no": block_no,
+                        "line_no": line_no,
+                        "span_no": span_no,
+                        "line_bbox": tuple(line["bbox"]),
+                        "block_bbox": tuple(block["bbox"]),
+                    })
+        return result
+
+    def text_blocks(self, index):
+        """Return unrotated multi-line/multi-span text blocks extracted via page.get_text('dict')."""
+        page = self.doc[index]
+        flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+        blocks = page.get_text("dict", flags=flags).get("blocks", [])
+        result = []
+        for block_no, block in enumerate(blocks):
+            if block.get("type") != 0:
+                continue
+            block_lines = []
+            for line_no, line in enumerate(block.get("lines", [])):
+                spans = [s for s in line.get("spans", []) if s.get("text", "")]
+                if not any(s["text"].strip() for s in spans):
+                    continue
+                direction = tuple(line.get("dir", (1.0, 0.0)))
+                block_lines.append({
+                    "line_no": line_no,
+                    "bbox": tuple(line["bbox"]),
+                    "direction": direction,
+                    "spans": [
+                        {
+                            "kind": "span",
+                            "text": s["text"],
+                            "bbox": tuple(s["bbox"]),
+                            "origin": tuple(s.get("origin", (s["bbox"][0], s["bbox"][3]))),
+                            "size": float(s["size"]),
+                            "color": int(s["color"]),
+                            "flags": int(s.get("flags", 0)),
+                            "font": s.get("font", ""),
+                            "direction": direction,
+                            "block_no": block_no,
+                            "line_no": line_no,
+                            "span_no": span_no,
+                        }
+                        for span_no, s in enumerate(spans)
+                    ],
+                })
+            if block_lines:
+                result.append({
+                    "kind": "block",
+                    "block_no": block_no,
+                    "bbox": tuple(block["bbox"]),
+                    "lines": block_lines,
+                })
+        return result
+
+    def block_for_span(self, index, span_item):
+        if span_item is None:
+            return None
+        blocks = self.text_blocks(index)
+        target_block_no = span_item.get("block_no")
+        if target_block_no is not None:
+            for blk in blocks:
+                if blk["block_no"] == target_block_no:
+                    return blk
+        target_rect = fitz.Rect(span_item["bbox"]).normalize()
+        hits = [blk for blk in blocks if fitz.Rect(blk["bbox"]).intersects(target_rect)]
+        return min(hits, key=lambda b: fitz.Rect(b["bbox"]).get_area()) if hits else None
+
     def span_at(self, index, point, line=None):
         """Verilen PDF koordinatındaki span stil, punto ve renk bilgilerini döndürür."""
         pt = fitz.Point(point)
-        if line is None:
-            all_lines = self.lines(index)
-            hits = [item for item in all_lines if pt in fitz.Rect(item["bbox"])]
-            if not hits:
-                return None
-            line = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
-
-        spans = line.get("spans") or []
-        hit_spans = [s for s in spans if pt in fitz.Rect(s["bbox"]) and s.get("text", "").strip()]
-        chosen = (
-            min(hit_spans, key=lambda s: fitz.Rect(s["bbox"]).get_area())
-            if hit_spans
-            else None
-        )
-        if chosen is None:
+        if line is not None and line.get("kind") == "span":
             chosen = line
+        else:
+            if line is None:
+                all_spans = self.text_spans(index)
+                hits = [item for item in all_spans if pt in fitz.Rect(item["bbox"])]
+                if not hits:
+                    return None
+                chosen = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
+            else:
+                spans = line.get("spans") or []
+                hit_spans = [s for s in spans if pt in fitz.Rect(s["bbox"]) and s.get("text", "").strip()]
+                chosen = (
+                    min(hit_spans, key=lambda s: fitz.Rect(s["bbox"]).get_area())
+                    if hit_spans
+                    else line
+                )
         style = detect_font_style(chosen.get("font", ""), int(chosen.get("flags", 0)))
         color_int = int(chosen.get("color", 0))
         return {
-            "text": line["text"],
-            "bbox": tuple(line["bbox"]),
-            "size": float(chosen.get("size", line["size"])),
+            "text": chosen["text"],
+            "bbox": tuple(chosen["bbox"]),
+            "origin": tuple(chosen.get("origin", (chosen["bbox"][0], chosen["bbox"][3]))),
+            "size": float(chosen["size"]),
             "color": color_int,
             "color_hex": f"#{color_int & 0xffffff:06x}",
             "flags": int(chosen.get("flags", 0)),
             "font": chosen.get("font", ""),
             "family": style["family"],
+            "exact_family": style["exact_family"],
             "bold": style["bold"],
             "italic": style["italic"],
         }
@@ -279,26 +537,51 @@ class PdfModel:
                 self.doc.xref_set_key(xref, "Annots", annotations)
 
     @staticmethod
-    def _tighten_vertical_bounds(rect, all_lines, bounds):
+    def _tighten_span_bounds(rect, all_spans, bounds):
         rect = fitz.Rect(rect).normalize()
-        y0, y1 = rect.y0, rect.y1
+        x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
         prev_y1 = None
         next_y0 = None
-        for other in all_lines:
+        left_x1 = None
+        right_x0 = None
+        cy_rect = (rect.y0 + rect.y1) * 0.5
+        cx_rect = (rect.x0 + rect.x1) * 0.5
+
+        for other in all_spans:
             o = fitz.Rect(other["bbox"]).normalize()
             inter = rect & o
-            if not inter.is_empty and rect.get_area() > 0 and inter.get_area() / rect.get_area() > 0.75:
+            if (
+                not inter.is_empty
+                and rect.get_area() > 0
+                and o.get_area() > 0
+                and inter.get_area() / rect.get_area() > 0.75
+                and inter.get_area() / o.get_area() > 0.75
+            ):
                 continue
-            if o.x1 <= rect.x0 - 2.0 or o.x0 >= rect.x1 + 2.0:
-                continue
-            cy_other = (o.y0 + o.y1) * 0.5
-            cy_rect = (rect.y0 + rect.y1) * 0.5
-            if cy_other < cy_rect:
-                if prev_y1 is None or o.y1 > prev_y1:
-                    prev_y1 = o.y1
-            elif cy_other > cy_rect:
-                if next_y0 is None or o.y0 < next_y0:
-                    next_y0 = o.y0
+
+            vert_overlap = min(rect.y1, o.y1) - max(rect.y0, o.y0)
+            horiz_overlap = min(rect.x1, o.x1) - max(rect.x0, o.x0)
+
+            # Yatay komşular (aynı satır üzerindeki diğer span'lar)
+            if vert_overlap > 2.0:
+                cx_other = (o.x0 + o.x1) * 0.5
+                if cx_other < cx_rect and o.x1 <= rect.x0 + 2.5:
+                    if left_x1 is None or o.x1 > left_x1:
+                        left_x1 = o.x1
+                elif cx_other > cx_rect and o.x0 >= rect.x1 - 2.5:
+                    if right_x0 is None or o.x0 < right_x0:
+                        right_x0 = o.x0
+
+            # Dikey komşular (üst ve alt satırlar)
+            if horiz_overlap > 0.5 and vert_overlap <= min(rect.height, o.height) * 0.45:
+                cy_other = (o.y0 + o.y1) * 0.5
+                if cy_other < cy_rect:
+                    if prev_y1 is None or o.y1 > prev_y1:
+                        prev_y1 = o.y1
+                elif cy_other > cy_rect:
+                    if next_y0 is None or o.y0 < next_y0:
+                        next_y0 = o.y0
+
         if prev_y1 is not None and rect.y0 - prev_y1 < 2.0:
             mid_top = (prev_y1 + rect.y0) * 0.5
             y0 = max(rect.y0, mid_top, prev_y1 + 0.8)
@@ -306,9 +589,16 @@ class PdfModel:
             mid_bot = (rect.y1 + next_y0) * 0.5
             y1 = min(rect.y1, mid_bot, next_y0 - 0.8)
         if y1 <= y0 + 1.0:
-            cy = (rect.y0 + rect.y1) * 0.5
-            y0, y1 = cy - 0.5, cy + 0.5
-        return (fitz.Rect(rect.x0, y0, rect.x1, y1) & bounds).normalize()
+            y0, y1 = cy_rect - 0.5, cy_rect + 0.5
+
+        if left_x1 is not None and rect.x0 - left_x1 < 2.0:
+            x0 = min(rect.x1 - 0.8, max(rect.x0 + 0.25, left_x1 + 0.35))
+        if right_x0 is not None and right_x0 - rect.x1 < 2.0:
+            x1 = max(x0 + 0.8, min(rect.x1 - 0.25, right_x0 - 0.35))
+        if x1 <= x0 + 0.8:
+            x0, x1 = cx_rect - 0.4, cx_rect + 0.4
+
+        return (fitz.Rect(x0, y0, x1, y1) & bounds).normalize()
 
     @staticmethod
     def _estimate_pure_background(arr, iy0, iy1, ix0, ix1):
@@ -467,7 +757,7 @@ class PdfModel:
         y_bot = search_top + bot_px / scale
 
         if y_bot <= y_top + 2.0:
-            fallback = self._tighten_vertical_bounds(rect, all_lines, bounds)
+            fallback = self._tighten_span_bounds(rect, all_lines, bounds)
             y_top, y_bot = fallback.y0, fallback.y1
             top_px = max(0, min(h_px - 1, int(round((y_top - search_top) * scale))))
             bot_px = max(top_px + 1, min(h_px - 1, int(round((y_bot - search_top) * scale))))
@@ -584,7 +874,7 @@ class PdfModel:
         italic=None,
         auto_fit=True,
     ):
-        all_lines = self.lines(index)
+        all_spans = self.text_spans(index)
         page = self.doc[index]
         rect = None
         tight_rect = None
@@ -594,7 +884,7 @@ class PdfModel:
             rect = fitz.Rect(item["bbox"]).normalize()
             origin = fitz.Point(item["origin"])
             direction = item.get("direction", (1.0, 0.0))
-            tight_rect = self._tighten_vertical_bounds(rect, all_lines, bounds)
+            tight_rect = self._tighten_span_bounds(rect, all_spans, bounds)
             has_image = any(fitz.Rect(info["bbox"]).intersects(tight_rect) for info in page.get_image_info())
         elif origin is None:
             raise ValueError("Metnin konumunu sayfa üzerinde seçin.")
@@ -603,7 +893,7 @@ class PdfModel:
 
         flags = int(item.get("flags", 0)) if item else 0
         font_name = item.get("font", "") if item else ""
-        fontfile = _pick_font(flags, font_name, family=font_family, bold=bold, italic=italic)
+        fontfile = _pick_font(flags, font_name, family=font_family, bold=bold, italic=italic, text=value)
         text_lines = value.splitlines() if value else []
         if value and not text_lines:
             text_lines = [value]
@@ -620,7 +910,7 @@ class PdfModel:
                         graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                     )
                 if has_image and not tight_rect.is_empty:
-                    self._wipe_scanned_line(index, rect, all_lines, bounds)
+                    self._wipe_scanned_line(index, rect, all_spans, bounds)
             page = self.doc[index]
 
             if value:
@@ -630,15 +920,47 @@ class PdfModel:
                 if horizontal:
                     font = fitz.Font(fontfile=str(fontfile))
                     bounds = (page.rect * page.derotation_matrix).normalize()
-                    if tight_rect is not None:
-                        x0 = max(bounds.x0 + 2.0, min(tight_rect.x0, bounds.x1 - 24.0))
+                    if tight_rect is not None and len(text_lines) == 1:
+                        right_limit = bounds.x1 - 4.0
+                        for other in all_spans:
+                            o = fitz.Rect(other["bbox"]).normalize()
+                            inter = rect & o
+                            if not inter.is_empty and rect.get_area() > 0 and inter.get_area() / rect.get_area() > 0.75:
+                                continue
+                            if o.x0 >= rect.x1 - 2.0 and min(rect.y1, o.y1) - max(rect.y0, o.y0) > 2.0:
+                                right_limit = min(right_limit, o.x0 - 3.0)
+                        right_limit = max(origin.x + 12.0, right_limit)
+                        avail_w = max(12.0, right_limit - origin.x)
+
+                        fit_size = float(size)
+                        if auto_fit:
+                            while fit_size > 6.0:
+                                w_req = font.text_length(value, fontsize=fit_size)
+                                if w_req <= avail_w:
+                                    break
+                                fit_size = max(6.0, fit_size - 0.25)
+
+                        page.insert_text(
+                            origin,
+                            value,
+                            fontsize=fit_size,
+                            fontname=resource,
+                            fontfile=str(fontfile),
+                            color=rgb,
+                        )
+                        applied_size = fit_size
+                    elif tight_rect is not None:
+                        x0 = max(bounds.x0 + 2.0, min(origin.x, bounds.x1 - 24.0))
                         y0 = max(bounds.y0 + 2.0, min(tight_rect.y0 - 0.5, bounds.y1 - float(size) * 1.2))
 
                         right_limit = bounds.x1 - 4.0
-                        for other in all_lines:
+                        for other in all_spans:
                             o = fitz.Rect(other["bbox"]).normalize()
+                            inter = rect & o
+                            if not inter.is_empty and rect.get_area() > 0 and inter.get_area() / rect.get_area() > 0.75:
+                                continue
                             if o.x0 > tight_rect.x1 - 2.0 and min(tight_rect.y1, o.y1) - max(tight_rect.y0, o.y0) > 2.0:
-                                right_limit = min(right_limit, o.x0 - 4.0)
+                                right_limit = min(right_limit, o.x0 - 3.0)
                         right_limit = max(x0 + 24.0, right_limit)
 
                         target_w = min(right_limit - x0, max(tight_rect.width + 6.0, 24.0))
@@ -751,6 +1073,86 @@ class PdfModel:
                         morph=(origin, fitz.Matrix(angle)),
                     )
         return applied_size
+
+    def change_rich_block(self, index, block_item, rich_lines):
+        """Çoklu stile sahip bir bloğu her parçasının rengi, fontu ve puntosunu koruyarak PDF'e yazar."""
+        if block_item is None:
+            return
+        all_spans = self.text_spans(index)
+        other_spans = [s for s in all_spans if s.get("block_no") != block_item.get("block_no")]
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        orig_lines = block_item.get("lines", [])
+        redact_targets = []
+        for ol in orig_lines:
+            lrect = fitz.Rect(ol["bbox"]).normalize()
+            t_rect = self._tighten_span_bounds(lrect, other_spans, bounds)
+            has_img = any(fitz.Rect(info["bbox"]).intersects(t_rect) for info in page.get_image_info())
+            redact_targets.append((lrect, t_rect, has_img))
+
+        with self.edit("Blok metin düzenleme"):
+            del page
+            if redact_targets:
+                with self._preserve_annots(index) as clean_page:
+                    for _, t_rect, _ in redact_targets:
+                        if not t_rect.is_empty:
+                            clean_page.add_redact_annot(t_rect, fill=None, cross_out=False)
+                    clean_page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_NONE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                    )
+                for lrect, t_rect, has_img in redact_targets:
+                    if has_img and not t_rect.is_empty:
+                        self._wipe_scanned_line(index, lrect, other_spans, bounds)
+
+            page = self.doc[index]
+            last_x = float(block_item["bbox"][0])
+            last_y = float(block_item["bbox"][1]) + 12.0
+
+            for line_idx, fragments in enumerate(rich_lines):
+                if line_idx < len(orig_lines) and orig_lines[line_idx].get("spans"):
+                    first_span = next(
+                        (s for s in orig_lines[line_idx]["spans"] if s.get("text", "").strip()),
+                        orig_lines[line_idx]["spans"][0],
+                    )
+                    x_start, y_baseline = first_span.get("origin", (orig_lines[line_idx]["bbox"][0], orig_lines[line_idx]["bbox"][3]))
+                else:
+                    max_sz = max((float(f.get("size", 12.0)) for f in fragments), default=12.0)
+                    x_start = last_x
+                    y_baseline = last_y + max_sz * 1.3
+                last_x, last_y = float(x_start), float(y_baseline)
+                cursor_x = float(x_start)
+
+                for frag in fragments:
+                    frag_text = frag.get("text", "")
+                    if not frag_text:
+                        continue
+                    frag_size = max(4.0, float(frag.get("size", 12.0)))
+                    frag_color = frag.get("color", "#000000")
+                    frag_family = frag.get("family")
+                    frag_font = frag.get("font", "")
+                    frag_bold = bool(frag.get("bold", False))
+                    frag_italic = bool(frag.get("italic", False))
+                    fontfile = _pick_font(
+                        0,
+                        font_name=frag_font,
+                        family=frag_family,
+                        bold=frag_bold,
+                        italic=frag_italic,
+                        text=frag_text,
+                    )
+                    font = fitz.Font(fontfile=str(fontfile))
+                    adv = font.text_length(frag_text, fontsize=frag_size)
+                    if frag_text.strip():
+                        page.insert_text(
+                            fitz.Point(cursor_x, float(y_baseline)),
+                            frag_text,
+                            fontsize=frag_size,
+                            fontname=f"Sayfa_{fontfile.stem}",
+                            fontfile=str(fontfile),
+                            color=_hex_to_rgb(frag_color),
+                        )
+                    cursor_x += adv
 
     def whiteout(self, index, rect):
         rect = fitz.Rect(rect).normalize()

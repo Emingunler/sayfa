@@ -1,12 +1,13 @@
 """Figma tarzı tuval, yüzen araç çubuğu ve gerçek metin/görsel/çizim düzenleme stüdyosu."""
+import html as html_lib
 import math
 from pathlib import Path
 
 import pymupdf as fitz
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QIcon, QImage,
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QPolygonF,
-                           QShortcut)
+                           QShortcut, QTextCharFormat)
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFrame, QGraphicsDropShadowEffect, QGraphicsLineItem,
                                QGraphicsObject, QGraphicsPolygonItem, QGraphicsScene,
@@ -19,7 +20,7 @@ from .design import (button, default_downloads_dir, label, refresh_widget_icons,
                      svg_icon, tool_button, unique_numbered_path)
 from .files import dropped_paths
 from .i18n import tr
-from .pdfmodel import FONT_FAMILIES, PdfModel
+from .pdfmodel import FONT_FAMILIES, PdfModel, detect_font_style
 from .theme import get_palette_tokens
 
 
@@ -340,6 +341,7 @@ class DrawPropertyBar(QFrame):
 
 class Canvas(QGraphicsView):
     clicked = Signal(QPointF)
+    double_clicked = Signal(QPointF)
     hovered = Signal(QPointF)
     region_selected = Signal(QRectF)
     shape_drawn = Signal(QPointF, QPointF)
@@ -433,6 +435,19 @@ class Canvas(QGraphicsView):
             self.clicked.emit(scene_pt)
         super().mousePressEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if isinstance(item, ImagePlacementItem):
+                super().mouseDoubleClickEvent(event)
+                return
+            if self.interaction_mode == "select":
+                self.double_clicked.emit(self.mapToScene(pos))
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event):
         pos = event.position().toPoint()
         scene_pt = self.mapToScene(pos)
@@ -505,8 +520,11 @@ class Editor(QWidget):
         self.model = None
         self.index = 0
         self.selected = self.anchor = self.placement = None
+        self.selected_block = None
         self.selected_object = None
         self._size_manual_lock = False
+        self._font_family_manual_lock = False
+        self._rich_mode = False
         self.outline = None
         self.hover_outline = None
         self.image_placer = None
@@ -609,6 +627,7 @@ class Editor(QWidget):
         self.view.setRenderHint(QPainter.SmoothPixmapTransform)
         self.view.draw_style_provider = self._current_draw_style
         self.view.clicked.connect(self.click_canvas)
+        self.view.double_clicked.connect(self.double_click_canvas)
         self.view.hovered.connect(self.on_canvas_hover)
         self.view.region_selected.connect(self.apply_region)
         self.view.shape_drawn.connect(self.apply_shape)
@@ -693,6 +712,7 @@ class Editor(QWidget):
         self.font_family = QComboBox()
         self.font_family.addItems(list(FONT_FAMILIES))
         self.font_family.setAccessibleName(tr("font_family_acc"))
+        self.font_family.currentIndexChanged.connect(self._on_font_family_edited)
         font_row.addWidget(self.font_family, 1)
 
         self.bold_btn = QPushButton("B")
@@ -703,6 +723,7 @@ class Editor(QWidget):
         self.bold_btn.setToolTip(tr("bold_tip"))
         self.bold_btn.setAccessibleName(tr("bold_tip"))
         self.bold_btn.setStyleSheet("font-weight: 700;")
+        self.bold_btn.toggled.connect(self._on_rich_bold_toggled)
         font_row.addWidget(self.bold_btn)
 
         self.italic_btn = QPushButton("I")
@@ -713,6 +734,7 @@ class Editor(QWidget):
         self.italic_btn.setToolTip(tr("italic_tip"))
         self.italic_btn.setAccessibleName(tr("italic_tip"))
         self.italic_btn.setStyleSheet("font-style: italic;")
+        self.italic_btn.toggled.connect(self._on_rich_italic_toggled)
         font_row.addWidget(self.italic_btn)
         props.addLayout(font_row)
 
@@ -735,8 +757,11 @@ class Editor(QWidget):
         self.auto_fit_cb.setToolTip(tr("auto_fit_tip"))
         props.addWidget(self.auto_fit_cb)
 
+        self.edit_block_button = button(tr("edit_full_block"), self.enter_block_edit_mode, icon_name="text_edit")
+        self.edit_block_button.setToolTip(tr("edit_full_block_tip"))
         self.apply_button = button(tr("apply_text"), self.apply, "primary", icon_name="check")
         self.delete_button = button(tr("delete_text"), lambda: self.apply(delete=True), "danger", icon_name="trash")
+        props.addWidget(self.edit_block_button)
         props.addWidget(self.apply_button)
         props.addWidget(self.delete_button)
 
@@ -815,6 +840,8 @@ class Editor(QWidget):
         self.auto_fit_cb.setText(tr("auto_fit"))
         self.auto_fit_cb.setToolTip(tr("auto_fit_tip"))
         self.ink.setText(tr("prop_color"))
+        self.edit_block_button.setText(tr("edit_full_block"))
+        self.edit_block_button.setToolTip(tr("edit_full_block_tip"))
         self.apply_button.setText(tr("apply_text"))
         self.delete_button.setText(tr("delete_text"))
         self.page_actions_lbl.setText(tr("page_actions"))
@@ -1130,7 +1157,7 @@ class Editor(QWidget):
         self.scene.clear()
         self.clear_selection()
         self.placement = ("text", None) if self.tool == "text" else None
-        self.spans = self.model.lines(self.index)
+        self.spans = self.model.text_spans(self.index)
         self.page_images = self.model.images(self.index)
         self.page_drawings = self.model.drawings(self.index)
 
@@ -1188,8 +1215,12 @@ class Editor(QWidget):
             self.scene.removeItem(self.hover_outline)
             self.hover_outline = None
 
-    def _on_size_edited(self, _value):
+    def _on_size_edited(self, value):
         self._size_manual_lock = True
+        if self._rich_mode and self.text.textCursor().hasSelection():
+            fmt = QTextCharFormat()
+            fmt.setFontPointSize(float(value))
+            self.text.textCursor().mergeCharFormat(fmt)
 
     def _set_size_programmatic(self, value):
         self.size.blockSignals(True)
@@ -1197,17 +1228,52 @@ class Editor(QWidget):
         self.size.blockSignals(False)
         self._size_manual_lock = False
 
+    def _on_font_family_edited(self, _index):
+        self._font_family_manual_lock = True
+        if self._rich_mode and self.text.textCursor().hasSelection():
+            fmt = QTextCharFormat()
+            fmt.setFontFamilies([self.font_family.currentText()])
+            self.text.textCursor().mergeCharFormat(fmt)
+
+    def _set_font_family_programmatic(self, family_name):
+        self.font_family.blockSignals(True)
+        if family_name and self.font_family.findText(family_name) < 0:
+            self.font_family.addItem(family_name)
+        if family_name:
+            self.font_family.setCurrentText(family_name)
+        self.font_family.blockSignals(False)
+        self._font_family_manual_lock = False
+
+    def _on_rich_bold_toggled(self, checked):
+        if self._rich_mode and self.text.textCursor().hasSelection():
+            fmt = QTextCharFormat()
+            fmt.setFontWeight(QFont.Bold if checked else QFont.Normal)
+            self.text.textCursor().mergeCharFormat(fmt)
+
+    def _on_rich_italic_toggled(self, checked):
+        if self._rich_mode and self.text.textCursor().hasSelection():
+            fmt = QTextCharFormat()
+            fmt.setFontItalic(bool(checked))
+            self.text.textCursor().mergeCharFormat(fmt)
+
     def clear_selection(self):
         self._clear_hover()
         if self.outline is not None:
             self.scene.removeItem(self.outline)
             self.outline = None
-        self.selected = self.anchor = None
+        self.selected = self.anchor = self.selected_block = None
         self.selected_object = None
+        self._rich_mode = False
+        self._font_family_manual_lock = False
+        self.text.setAcceptRichText(False)
         self.text.clear()
-        self.font_family.setCurrentText("Segoe UI")
+        self._set_font_family_programmatic("Segoe UI")
+        self.bold_btn.blockSignals(True)
+        self.italic_btn.blockSignals(True)
         self.bold_btn.setChecked(False)
         self.italic_btn.setChecked(False)
+        self.bold_btn.blockSignals(False)
+        self.italic_btn.blockSignals(False)
         self._set_size_programmatic(12)
         self.set_color("#202127")
         self.enable_form(False)
@@ -1216,12 +1282,15 @@ class Editor(QWidget):
     def enable_form(self, enabled):
         for widget in (self.text, self.font_family, self.bold_btn, self.italic_btn, self.size, self.ink, self.auto_fit_cb, self.apply_button):
             widget.setEnabled(enabled)
-        self.delete_button.setEnabled(self.selected is not None)
-        self.delete_obj_btn.setEnabled(self.selected is not None or self.selected_object is not None)
+        self.edit_block_button.setEnabled(self.selected is not None and not self._rich_mode)
+        self.delete_button.setEnabled(self.selected is not None or self.selected_block is not None)
+        self.delete_obj_btn.setEnabled(
+            self.selected is not None or self.selected_block is not None or self.selected_object is not None
+        )
 
     def form_values(self):
         return (
-            self.text.toPlainText(),
+            self.text.toHtml() if self._rich_mode else self.text.toPlainText(),
             self.size.value(),
             self.color,
             self.font_family.currentText(),
@@ -1242,6 +1311,10 @@ class Editor(QWidget):
         color = QColorDialog.getColor(QColor(self.color), self, tr("pick_text_color"))
         if color.isValid():
             self.set_color(color.name())
+            if self._rich_mode and self.text.textCursor().hasSelection():
+                fmt = QTextCharFormat()
+                fmt.setForeground(QColor(color.name()))
+                self.text.textCursor().mergeCharFormat(fmt)
 
     def _hit_object(self, pdf_point):
         img_hits = [img for img in self.page_images if pdf_point in fitz.Rect(img["bbox"])]
@@ -1411,12 +1484,20 @@ class Editor(QWidget):
         if hits:
             item = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
             self.selected = item
+            self.selected_block = None
+            self._rich_mode = False
+            self.text.setAcceptRichText(False)
             rect = fitz.Rect(item["bbox"])
             span_info = self.model.span_at(self.index, point, item) or {}
-            self.text.setPlainText(item["text"])
-            self.font_family.setCurrentText(span_info.get("family", "Segoe UI"))
+            self.text.setPlainText(item["text"].replace("\xa0", " "))
+            ui_family = span_info.get("exact_family") or span_info.get("family", "Segoe UI")
+            self._set_font_family_programmatic(ui_family)
+            self.bold_btn.blockSignals(True)
+            self.italic_btn.blockSignals(True)
             self.bold_btn.setChecked(bool(span_info.get("bold", False)))
             self.italic_btn.setChecked(bool(span_info.get("italic", False)))
+            self.bold_btn.blockSignals(False)
+            self.italic_btn.blockSignals(False)
             self._set_size_programmatic(span_info.get("size", item["size"]))
             self.set_color(span_info.get("color_hex", f"#{item['color'] & 0xffffff:06x}"))
             box = (rect * page.rotation_matrix).normalize()
@@ -1449,10 +1530,134 @@ class Editor(QWidget):
                 return
         self.update_footer()
 
+    def double_click_canvas(self, scene_point):
+        if not self.model or self.image_placer is not None or self.tool not in ("select", "edit_text"):
+            return
+        pos = fitz.Point(scene_point.x(), scene_point.y())
+        page = self.model.doc[self.index]
+        if pos not in page.rect:
+            return
+        if self.pending() and not self.apply():
+            return
+        page = self.model.doc[self.index]
+        point = pos * page.derotation_matrix
+        del page
+        hits = [item for item in self.spans if point in fitz.Rect(item["bbox"])]
+        block = None
+        if hits:
+            item = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
+            block = self.model.block_for_span(self.index, item)
+        if block is None:
+            blk_hits = [b for b in self.model.text_blocks(self.index) if point in fitz.Rect(b["bbox"])]
+            if blk_hits:
+                block = min(blk_hits, key=lambda b: fitz.Rect(b["bbox"]).get_area())
+        if block is not None:
+            self.select_block_for_editing(block)
+
+    def enter_block_edit_mode(self):
+        if not self.model or self.selected is None:
+            return
+        block = self.model.block_for_span(self.index, self.selected)
+        if block is not None:
+            self.select_block_for_editing(block)
+
+    def select_block_for_editing(self, block):
+        self.clear_selection()
+        self.selected_block = block
+        self._rich_mode = True
+        self.text.setAcceptRichText(True)
+
+        paragraphs = []
+        first_styled = None
+        for line in block.get("lines", []):
+            span_htmls = []
+            for sp in line.get("spans", []):
+                sp_text = sp.get("text", "").replace("\xa0", " ")
+                if not sp_text:
+                    continue
+                style = detect_font_style(sp.get("font", ""), int(sp.get("flags", 0)))
+                fam = style.get("exact_family") or style.get("family", "Segoe UI")
+                color_hex = f"#{int(sp.get('color', 0)) & 0xffffff:06x}"
+                pt_size = float(sp.get("size", 12.0))
+                weight = 700 if style["bold"] else 400
+                fstyle = "italic" if style["italic"] else "normal"
+                if first_styled is None and sp_text.strip():
+                    first_styled = (fam, style["bold"], style["italic"], pt_size, color_hex)
+                span_htmls.append(
+                    f"<span style=\"color:{color_hex}; font-size:{pt_size:.2f}pt; "
+                    f"font-weight:{weight}; font-style:{fstyle}; font-family:'{html_lib.escape(fam)}';\">"
+                    f"{html_lib.escape(sp_text)}</span>"
+                )
+            if span_htmls:
+                paragraphs.append(f"<p style=\"margin:0;\">{''.join(span_htmls)}</p>")
+
+        self.text.setHtml("".join(paragraphs))
+
+        if first_styled is not None:
+            fam, is_bold, is_italic, pt_size, color_hex = first_styled
+            self._set_font_family_programmatic(fam)
+            self.bold_btn.blockSignals(True)
+            self.italic_btn.blockSignals(True)
+            self.bold_btn.setChecked(is_bold)
+            self.italic_btn.setChecked(is_italic)
+            self.bold_btn.blockSignals(False)
+            self.italic_btn.blockSignals(False)
+            self._set_size_programmatic(pt_size)
+            self.set_color(color_hex)
+
+        page = self.model.doc[self.index]
+        box = (fitz.Rect(block["bbox"]) * page.rotation_matrix).normalize()
+        pen = QPen(QColor("#3B82F6"), 1.5, Qt.DashLine)
+        pen.setCosmetic(True)
+        self.outline = self.scene.addRect(
+            QRectF(box.x0, box.y0, box.width, box.height),
+            pen,
+            QBrush(QColor(59, 130, 246, 28)),
+        )
+        self.enable_form(True)
+        self.status.setText(tr("block_edit_status"))
+        self.original = self.form_values()
+
+    def _extract_rich_lines(self):
+        doc = self.text.document()
+        rich_lines = []
+        blk = doc.begin()
+        while blk.isValid():
+            frags = []
+            it = blk.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid() and frag.text():
+                    fmt = frag.charFormat()
+                    fg = fmt.foreground()
+                    c = fg.color() if fg.style() != Qt.NoBrush else QColor("#000000")
+                    color_hex = f"#{c.red():02x}{c.green():02x}{c.blue():02x}"
+                    pt = fmt.fontPointSize()
+                    if pt <= 0:
+                        pt = fmt.font().pointSizeF()
+                    if pt <= 0:
+                        pt = self.size.value()
+                    is_bold = fmt.fontWeight() >= QFont.DemiBold or fmt.font().bold()
+                    is_italic = fmt.fontItalic() or fmt.font().italic()
+                    families = fmt.fontFamilies() if hasattr(fmt, "fontFamilies") else []
+                    fam = next((f for f in families if f), "") or fmt.font().family() or "Segoe UI"
+                    frags.append({
+                        "text": frag.text().replace("\xa0", " "),
+                        "size": float(pt),
+                        "color": color_hex,
+                        "bold": bool(is_bold),
+                        "italic": bool(is_italic),
+                        "family": fam,
+                    })
+                it += 1
+            rich_lines.append(frags)
+            blk = blk.next()
+        return rich_lines
+
     def delete_selected(self):
         if not self.model:
             return
-        if self.selected is not None:
+        if self.selected is not None or self.selected_block is not None:
             self.apply(delete=True)
             return
         if self.selected_object is None:
@@ -1470,10 +1675,24 @@ class Editor(QWidget):
             self.alert(exc)
 
     def apply(self, checked=False, delete=False):
+        if self.selected_block is not None:
+            try:
+                rich_lines = [] if delete else self._extract_rich_lines()
+                self.model.change_rich_block(self.index, self.selected_block, rich_lines)
+                self.render()
+                return True
+            except Exception as exc:
+                self.alert(exc)
+                return False
         if self.selected is None and self.anchor is None:
             return True
         try:
             use_auto_fit = self.auto_fit_cb.isChecked() and not self._size_manual_lock
+            chosen_family = (
+                self.font_family.currentText()
+                if (self.selected is None or self._font_family_manual_lock)
+                else None
+            )
             self.model.change_text(
                 self.index,
                 self.selected,
@@ -1481,7 +1700,7 @@ class Editor(QWidget):
                 self.size.value(),
                 self.color,
                 self.anchor,
-                font_family=self.font_family.currentText(),
+                font_family=chosen_family,
                 bold=self.bold_btn.isChecked(),
                 italic=self.italic_btn.isChecked(),
                 auto_fit=use_auto_fit,

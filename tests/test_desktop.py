@@ -1197,6 +1197,253 @@ class DesktopChecks(unittest.TestCase):
         self.assertEqual(w.editor.save_button.text(), "Farklı Kaydet")
         self.assertEqual(w.settings.check_updates_btn.text(), "Güncellemeleri Denetle")
 
+    def test_span_edit_preserves_sibling_heading_style_and_baseline(self):
+        source = self.root / "karisik_satir.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                (50, 120),
+                "BAŞLIK ",
+                fontfile="C:/Windows/Fonts/arialbd.ttf",
+                fontname="H1",
+                fontsize=20,
+                color=(1.0, 0.0, 0.0),
+            )
+            page.insert_text(
+                (135, 120),
+                "normal metin satırı",
+                fontfile="C:/Windows/Fonts/arial.ttf",
+                fontname="B1",
+                fontsize=11,
+                color=(0.0, 0.0, 0.0),
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+
+            black_span = next(
+                s for s in editor.model.text_spans(0)
+                if "normal metin satırı" in s["text"].replace("\xa0", " ")
+            )
+            cx = (black_span["bbox"][0] + black_span["bbox"][2]) * 0.5
+            cy = (black_span["bbox"][1] + black_span["bbox"][3]) * 0.5
+            pos = editor.view.mapFromScene(QPointF(cx, cy))
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+            self.app.processEvents()
+
+            self.assertIn("normal metin satırı", editor.text.toPlainText())
+            self.assertNotIn("BAŞLIK", editor.text.toPlainText())
+            self.assertAlmostEqual(editor.size.value(), 11.0, delta=0.2)
+            self.assertEqual(editor.color.lower(), "#000000")
+            self.assertFalse(editor.bold_btn.isChecked())
+
+            editor.text.setPlainText("normal metin satırx")
+            self.assertTrue(editor.apply())
+
+            dest = self.root / "karisik_satir_duzenlendi.pdf"
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(dest), "")):
+                self.assertTrue(editor.save())
+
+            with fitz.open(dest) as saved_doc:
+                spans = []
+                for blk in saved_doc[0].get_text("dict").get("blocks", []):
+                    for line in blk.get("lines", []):
+                        for sp in line.get("spans", []):
+                            if sp.get("text", "").strip():
+                                spans.append(sp)
+
+                red_head = next(s for s in spans if "BAŞLIK" in s["text"])
+                updated_black = next(s for s in spans if "satırx" in s["text"])
+
+                self.assertEqual(int(red_head["color"]) & 0xffffff, 0xff0000)
+                self.assertAlmostEqual(float(red_head["size"]), 20.0, delta=0.2)
+                self.assertAlmostEqual(float(red_head["origin"][0]), 50.0, delta=0.5)
+                self.assertAlmostEqual(float(red_head["origin"][1]), 120.0, delta=0.5)
+
+                self.assertEqual(int(updated_black["color"]) & 0xffffff, 0x000000)
+                self.assertAlmostEqual(float(updated_black["size"]), 11.0, delta=0.2)
+                self.assertAlmostEqual(float(updated_black["origin"][1]), 120.0, delta=0.5)
+                self.assertNotIn("satırı", saved_doc[0].get_text())
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+    def test_subset_exact_system_font_matching_and_fallback(self):
+        from studio.pdfmodel import _pick_font, resolve_exact_system_font
+
+        g_path, g_fam = resolve_exact_system_font("ABCDEF+Georgia-Bold", bold=True, italic=False, text="Başlık")
+        self.assertIsNotNone(g_path)
+        self.assertEqual(g_path.name.lower(), "georgiab.ttf")
+        self.assertEqual(g_fam, "Georgia")
+
+        t_path, t_fam = resolve_exact_system_font("XYZABC+Tahoma-Bold", bold=True, italic=False, text="Başlık")
+        self.assertIsNotNone(t_path)
+        self.assertEqual(t_path.name.lower(), "tahomabd.ttf")
+        self.assertEqual(t_fam, "Tahoma")
+
+        tr_path, _ = resolve_exact_system_font("MNOPQR+TimesNewRomanPS-BoldItalicMT", bold=True, italic=True, text="Şğüİöç")
+        self.assertIsNotNone(tr_path)
+        self.assertEqual(tr_path.name.lower(), "timesbi.ttf")
+
+        fb_serif = _pick_font(flags=4 | 16, font_name="ABCDEF+UnknownCustomSerif-Bold", text="Şğüİöç")
+        self.assertEqual(fb_serif.name.lower(), "timesbd.ttf")
+        fb_mono = _pick_font(flags=8 | 2, font_name="ABCDEF+UnknownCustomMono-Italic", text="Şğüİöç")
+        self.assertEqual(fb_mono.name.lower(), "consolai.ttf")
+
+        # Gerçek PDF içinde subset Georgia-Bold düzenlemesi yapıldığında Georgia ailesi korunmalı
+        source = self.root / "georgia.pdf"
+        with fitz.open() as doc:
+            doc.new_page(width=500, height=300).insert_text(
+                (50, 90),
+                "Georgia Başlık",
+                fontfile="C:/Windows/Fonts/georgiab.ttf",
+                fontname="G1",
+                fontsize=16,
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+            sp = editor.model.text_spans(0)[0]
+            cx = (sp["bbox"][0] + sp["bbox"][2]) * 0.5
+            cy = (sp["bbox"][1] + sp["bbox"][3]) * 0.5
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=editor.view.mapFromScene(QPointF(cx, cy)))
+            self.app.processEvents()
+            self.assertEqual(editor.font_family.currentText(), "Georgia")
+
+            editor.text.setPlainText("Georgia Başlıx")
+            self.assertTrue(editor.apply())
+            saved_sp = editor.model.text_spans(0)[0]
+            self.assertIn("georgia", saved_sp["font"].lower())
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+    def test_span_growth_prevents_right_sibling_overlap(self):
+        source = self.root / "sibling_overlap.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=400)
+            page.insert_text((50, 100), "Sol", fontfile="C:/Windows/Fonts/arial.ttf", fontname="F1", fontsize=14)
+            page.insert_text(
+                (130, 100),
+                "Sağ Komşu",
+                fontfile="C:/Windows/Fonts/arial.ttf",
+                fontname="F2",
+                fontsize=14,
+                color=(0x25 / 255.0, 0x63 / 255.0, 0xEB / 255.0),
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+            left_sp = next(s for s in editor.model.text_spans(0) if "Sol" in s["text"])
+            cx = (left_sp["bbox"][0] + left_sp["bbox"][2]) * 0.5
+            cy = (left_sp["bbox"][1] + left_sp["bbox"][3]) * 0.5
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=editor.view.mapFromScene(QPointF(cx, cy)))
+            editor.text.setPlainText("Çok uzun yeni metin Şğüİöç")
+            self.assertTrue(editor.apply())
+
+            spans = editor.model.text_spans(0)
+            updated_left = next(s for s in spans if "Çok" in s["text"])
+            right_sp = next(s for s in spans if "Sağ" in s["text"])
+            self.assertLess(updated_left["bbox"][2], right_sp["bbox"][0])
+            self.assertAlmostEqual(updated_left["origin"][1], 100.0, delta=0.5)
+            self.assertEqual(int(right_sp["color"]) & 0xffffff, 0x2563eb)
+            self.assertAlmostEqual(right_sp["size"], 14.0, delta=0.2)
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+    def test_rich_text_block_edit_preserves_multiple_styles(self):
+        source = self.root / "zengin_blok.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=400)
+            page.insert_text(
+                (50, 120),
+                "KIRMIZI ",
+                fontfile="C:/Windows/Fonts/arialbd.ttf",
+                fontname="H1",
+                fontsize=20,
+                color=(1.0, 0.0, 0.0),
+            )
+            page.insert_text(
+                (145, 120),
+                "siyah metin",
+                fontfile="C:/Windows/Fonts/arial.ttf",
+                fontname="B1",
+                fontsize=11,
+                color=(0.0, 0.0, 0.0),
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+            black_sp = next(s for s in editor.model.text_spans(0) if "siyah" in s["text"])
+            cx = (black_sp["bbox"][0] + black_sp["bbox"][2]) * 0.5
+            cy = (black_sp["bbox"][1] + black_sp["bbox"][3]) * 0.5
+            pos = editor.view.mapFromScene(QPointF(cx, cy))
+
+            # Tek tık -> span modu, ardından "Tüm Bloğu Düzenle" butonu -> rich mode
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+            self.assertFalse(editor._rich_mode)
+            editor.edit_block_button.click()
+            self.assertTrue(editor._rich_mode)
+            self.assertTrue(editor.text.acceptRichText())
+
+            # Çift tıklama ile de blok modu açılmalı
+            editor.clear_selection()
+            QTest.mouseDClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+            self.assertTrue(editor._rich_mode)
+
+            html_content = editor.text.toHtml()
+            self.assertIn("20", html_content)
+            self.assertIn("11", html_content)
+            self.assertTrue("#ff0000" in html_content.lower() or "rgb(255, 0, 0)" in html_content.lower())
+
+            cursor = editor.text.textCursor()
+            plain = editor.text.toPlainText()
+            idx = plain.find("metin")
+            self.assertGreaterEqual(idx, 0)
+            cursor.setPosition(idx)
+            cursor.setPosition(idx + len("metin"), cursor.MoveMode.KeepAnchor)
+            cursor.insertText("satır")
+            editor.setFocus()
+            self.assertTrue(editor.apply())
+
+            dest = self.root / "zengin_blok_kayit.pdf"
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(dest), "")):
+                self.assertTrue(editor.save())
+
+            with fitz.open(dest) as saved_doc:
+                spans = []
+                for blk in saved_doc[0].get_text("dict").get("blocks", []):
+                    for line in blk.get("lines", []):
+                        for sp in line.get("spans", []):
+                            if sp.get("text", "").strip():
+                                spans.append(sp)
+                red_sp = next(s for s in spans if "KIRMIZI" in s["text"])
+                blk_sp = next(s for s in spans if "satır" in s["text"].replace("\xa0", " "))
+                self.assertEqual(int(red_sp["color"]) & 0xffffff, 0xff0000)
+                self.assertAlmostEqual(float(red_sp["size"]), 20.0, delta=0.2)
+                self.assertEqual(int(blk_sp["color"]) & 0xffffff, 0x000000)
+                self.assertAlmostEqual(float(blk_sp["size"]), 11.0, delta=0.2)
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
 
 if __name__ == "__main__":
     unittest.main()
