@@ -1,0 +1,787 @@
+"""PyMuPDF tabanlı PDF belge modeli: satır bazlı gerçek silme, düzenleme, beyaz kapatıcı ve vurgulama."""
+from contextlib import contextmanager
+import io
+import math
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image
+import pymupdf as fitz
+
+
+def _pick_font(flags=0):
+    fonts_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    variants = {0: "segoeui.ttf", 2: "segoeuii.ttf", 16: "segoeuib.ttf", 18: "segoeuiz.ttf"}
+    candidate = fonts_dir / variants.get(flags & 18, "segoeui.ttf")
+    if candidate.is_file():
+        return candidate
+    for fallback in ("segoeui.ttf", "arial.ttf", "calibri.ttf", "tahoma.ttf"):
+        path = fonts_dir / fallback
+        if path.is_file():
+            return path
+    raise FileNotFoundError("Türkçe karakter destekli sistem yazı tipi bulunamadı.")
+
+
+def _hex_to_rgb(color):
+    value = (color or "#3B82F6").lstrip("#")
+    if len(value) != 6:
+        return (0.23, 0.51, 0.96)
+    return tuple(int(value[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+class PdfModel:
+    def __init__(self, filename):
+        self.path = Path(filename)
+        self.work = TemporaryDirectory(prefix="Sayfa-belge-")
+        initial = Path(self.work.name) / "ilk.pdf"
+        shutil.copyfile(self.path, initial)
+        self.versions = [initial]
+        self.position = 0
+        self.doc = fitz.open(initial)
+        if self.doc.needs_pass or not len(self.doc):
+            self.doc.close()
+            raise ValueError("Düzenlemek için kilidi açık ve en az bir sayfası olan bir PDF seçin.")
+        self.saved = initial
+
+    @property
+    def dirty(self):
+        return self.versions[self.position] != self.saved
+
+    def close(self):
+        self.doc.close()
+        self.work.cleanup()
+
+    def restore(self, position):
+        new_doc = fitz.open(self.versions[position])
+        self.doc.close()
+        self.doc = new_doc
+        self.position = position
+
+    @contextmanager
+    def edit(self, title):
+        new = Path(self.work.name) / (uuid4().hex + ".pdf")
+        try:
+            yield
+            self.doc.save(new, deflate=True)
+        except Exception:
+            self.restore(self.position)
+            new.unlink(missing_ok=True)
+            raise
+        for future in self.versions[self.position + 1:]:
+            future.unlink(missing_ok=True)
+        self.versions[self.position + 1:] = [new]
+        self.restore(self.position + 1)
+        if len(self.versions) > 16:
+            self.versions.pop(0).unlink(missing_ok=True)
+            self.position -= 1
+
+    def lines(self, index):
+        """Return unrotated line descriptors extracted via page.get_text('dict')."""
+        page = self.doc[index]
+        flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+        blocks = page.get_text("dict", flags=flags).get("blocks", [])
+        result = []
+        for block in blocks:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                spans = [s for s in line.get("spans", []) if s.get("text", "")]
+                text = "".join(s["text"] for s in spans)
+                if not text.strip():
+                    continue
+                non_space = [s for s in spans if s["text"].strip()] or spans
+                dominant = max(non_space, key=lambda s: len(s["text"].strip()))
+                result.append({
+                    "text": text,
+                    "bbox": tuple(line["bbox"]),
+                    "size": float(dominant["size"]),
+                    "color": int(dominant["color"]),
+                    "flags": int(dominant.get("flags", 0)),
+                    "origin": tuple(dominant.get("origin", (line["bbox"][0], line["bbox"][3]))),
+                    "font": dominant.get("font", ""),
+                    "direction": tuple(line.get("dir", (1.0, 0.0))),
+                })
+        return result
+
+    def spans(self, index):
+        return self.lines(index)
+
+    @contextmanager
+    def _preserve_annots(self, index):
+        xref = self.doc[index].xref
+        annotation_type, annotations = self.doc.xref_get_key(xref, "Annots")
+        has_annots = annotation_type != "null" and annotations.strip() != "[]"
+        if has_annots:
+            self.doc.xref_set_key(xref, "Annots", "[]")
+        try:
+            yield self.doc[index]
+        finally:
+            if has_annots:
+                self.doc.xref_set_key(xref, "Annots", annotations)
+
+    @staticmethod
+    def _tighten_vertical_bounds(rect, all_lines, bounds):
+        rect = fitz.Rect(rect).normalize()
+        y0, y1 = rect.y0, rect.y1
+        prev_y1 = None
+        next_y0 = None
+        for other in all_lines:
+            o = fitz.Rect(other["bbox"]).normalize()
+            inter = rect & o
+            if not inter.is_empty and rect.get_area() > 0 and inter.get_area() / rect.get_area() > 0.75:
+                continue
+            if o.x1 <= rect.x0 - 2.0 or o.x0 >= rect.x1 + 2.0:
+                continue
+            cy_other = (o.y0 + o.y1) * 0.5
+            cy_rect = (rect.y0 + rect.y1) * 0.5
+            if cy_other < cy_rect:
+                if prev_y1 is None or o.y1 > prev_y1:
+                    prev_y1 = o.y1
+            elif cy_other > cy_rect:
+                if next_y0 is None or o.y0 < next_y0:
+                    next_y0 = o.y0
+        if prev_y1 is not None and rect.y0 - prev_y1 < 2.0:
+            mid_top = (prev_y1 + rect.y0) * 0.5
+            y0 = max(rect.y0, mid_top, prev_y1 + 0.8)
+        if next_y0 is not None and next_y0 - rect.y1 < 2.0:
+            mid_bot = (rect.y1 + next_y0) * 0.5
+            y1 = min(rect.y1, mid_bot, next_y0 - 0.8)
+        if y1 <= y0 + 1.0:
+            cy = (rect.y0 + rect.y1) * 0.5
+            y0, y1 = cy - 0.5, cy + 0.5
+        return (fitz.Rect(rect.x0, y0, rect.x1, y1) & bounds).normalize()
+
+    @staticmethod
+    def _estimate_pure_background(arr, iy0, iy1, ix0, ix1):
+        h, w, _ = arr.shape
+        ring_mask = np.ones((h, w), dtype=bool)
+        ring_mask[iy0:iy1, ix0:ix1] = False
+        ring = arr[ring_mask]
+        if len(ring) == 0:
+            return np.array([255.0, 255.0, 255.0], dtype=np.float32), 0.0
+        q = ring.astype(np.int32) >> 2
+        keys = (q[:, 0] << 12) | (q[:, 1] << 6) | q[:, 2]
+        vals, counts = np.unique(keys, return_counts=True)
+        mode_key = vals[int(np.argmax(counts))]
+        c0 = np.median(ring[keys == mode_key], axis=0)
+        ring_dist = np.max(np.abs(ring.astype(np.float32) - c0), axis=1)
+        pure = ring[ring_dist <= 24.0]
+        if len(pure) < max(8, len(ring) // 6):
+            pure = ring[ring_dist <= 45.0]
+        if len(pure) == 0:
+            pure = ring
+        exact_keys = (
+            (pure[:, 0].astype(np.int32) << 16)
+            | (pure[:, 1].astype(np.int32) << 8)
+            | pure[:, 2].astype(np.int32)
+        )
+        e_vals, e_counts = np.unique(exact_keys, return_counts=True)
+        top_idx = int(np.argmax(e_counts))
+        if e_counts[top_idx] * 4 >= len(pure):
+            packed = int(e_vals[top_idx])
+            bg_rgb = np.array([(packed >> 16) & 255, (packed >> 8) & 255, packed & 255], dtype=np.float32)
+        else:
+            bg_rgb = np.median(pure, axis=0).astype(np.float32)
+        noise = float(np.percentile(np.max(np.abs(pure.astype(np.float32) - bg_rgb), axis=1), 95))
+        return bg_rgb, noise
+
+    @classmethod
+    def _sample_background(cls, page, unrot_rect):
+        rot_rect = (fitz.Rect(unrot_rect) * page.rotation_matrix).normalize()
+        outer = (rot_rect + (-3, -3, 3, 3)) & page.rect
+        if outer.is_empty or outer.width < 2 or outer.height < 2:
+            return (1.0, 1.0, 1.0)
+        pix = page.get_pixmap(clip=outer, colorspace=fitz.csRGB, alpha=False)
+        if pix.width < 1 or pix.height < 1:
+            return (1.0, 1.0, 1.0)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        ix0 = max(0, int(round(rot_rect.x0 - outer.x0)))
+        iy0 = max(0, int(round(rot_rect.y0 - outer.y0)))
+        ix1 = min(pix.width, int(round(rot_rect.x1 - outer.x0)))
+        iy1 = min(pix.height, int(round(rot_rect.y1 - outer.y0)))
+        bg_rgb, _ = cls._estimate_pure_background(arr, iy0, iy1, ix0, ix1)
+        return (float(bg_rgb[0]) / 255.0, float(bg_rgb[1]) / 255.0, float(bg_rgb[2]) / 255.0)
+
+    @staticmethod
+    def _find_valley_y(row_ink, start_idx, end_idx, prefer_side):
+        start_idx = max(0, min(len(row_ink) - 1, start_idx))
+        end_idx = max(start_idx, min(len(row_ink) - 1, end_idx))
+        sub = row_ink[start_idx:end_idx + 1]
+        if len(sub) == 0:
+            return start_idx
+        min_val = int(sub.min())
+        valley = sub <= min_val
+        runs = []
+        i = 0
+        while i < len(valley):
+            if valley[i]:
+                j = i
+                while j + 1 < len(valley) and valley[j + 1]:
+                    j += 1
+                runs.append((i, j))
+                i = j + 1
+            else:
+                i += 1
+        best = max(runs, key=lambda r: (r[1] - r[0], -abs((r[0] + r[1]) * 0.5 - len(sub) * 0.5)))
+        r0, r1 = best
+        if prefer_side == "top" and r0 == 0 and r1 < len(sub) - 1:
+            return start_idx + max(0, r1 - 2)
+        if prefer_side == "bottom" and r1 == len(sub) - 1 and r0 > 0:
+            return start_idx + min(len(sub) - 1, r0 + 2)
+        return start_idx + (r0 + r1) // 2
+
+    def _wipe_scanned_line(self, index, rect, all_lines, bounds):
+        page = self.doc[index]
+        rect = fitz.Rect(rect).normalize()
+        prev_rect = None
+        next_rect = None
+        left_x1 = None
+        right_x0 = None
+        cy_rect = (rect.y0 + rect.y1) * 0.5
+
+        for other in all_lines:
+            o = fitz.Rect(other["bbox"]).normalize()
+            inter = rect & o
+            if not inter.is_empty and rect.get_area() > 0 and inter.get_area() / rect.get_area() > 0.75:
+                continue
+            if o.x1 > rect.x0 - 2.0 and o.x0 < rect.x1 + 2.0:
+                cy_other = (o.y0 + o.y1) * 0.5
+                if cy_other < cy_rect:
+                    if prev_rect is None or o.y1 > prev_rect.y1:
+                        prev_rect = o
+                elif cy_other > cy_rect:
+                    if next_rect is None or o.y0 < next_rect.y0:
+                        next_rect = o
+            elif min(rect.y1, o.y1) - max(rect.y0, o.y0) > 2.0:
+                if o.x1 <= rect.x0 + 1.0 and (left_x1 is None or o.x1 > left_x1):
+                    left_x1 = o.x1
+                if o.x0 >= rect.x1 - 1.0 and (right_x0 is None or o.x0 < right_x0):
+                    right_x0 = o.x0
+
+        x0 = max(bounds.x0, rect.x0 - 6.0)
+        x1 = min(bounds.x1, rect.x1 + max(12.0, rect.width * 0.12))
+        if left_x1 is not None:
+            x0 = max(x0, left_x1 + 0.8)
+        if right_x0 is not None:
+            x1 = min(x1, right_x0 - 0.8)
+        if x1 <= x0 + 2.0:
+            x0, x1 = rect.x0, rect.x1
+
+        search_top = max(bounds.y0, rect.y0 - 8.0)
+        if prev_rect is not None:
+            search_top = max(search_top, (prev_rect.y0 + prev_rect.y1) * 0.5 + prev_rect.height * 0.2)
+        search_bot = min(bounds.y1, rect.y1 + 8.0)
+        if next_rect is not None:
+            search_bot = min(search_bot, (next_rect.y0 + next_rect.y1) * 0.5 - next_rect.height * 0.2)
+        if search_bot <= search_top + 2.0:
+            return
+
+        scale = 3.0
+        unrot_band = (fitz.Rect(x0, search_top, x1, search_bot) & bounds).normalize()
+        rot_band = (unrot_band * page.rotation_matrix).normalize()
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=rot_band, colorspace=fitz.csRGB, alpha=False)
+        if pix.width < 2 or pix.height < 2:
+            return
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        if page.rotation:
+            arr = np.rot90(arr, k=(page.rotation % 360) // 90)
+        h_px, w_px, _ = arr.shape
+
+        bg_rgb, noise = self._estimate_pure_background(arr, h_px, h_px, 0, 0)
+        gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        bg_gray = float(0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2])
+        thresh_g = max(16.0, noise * 2.0 + 7.0)
+        ink_map = (np.abs(gray - bg_gray) > thresh_g) | (
+            np.max(np.abs(arr.astype(np.float32) - bg_rgb), axis=2) > thresh_g + 4.0
+        )
+        if int(ink_map.sum()) < 4:
+            return
+
+        row_ink = ink_map.sum(axis=1)
+        ocr_y0_px = max(0, min(h_px - 1, int(round((rect.y0 - search_top) * scale))))
+        ocr_y1_px = max(ocr_y0_px + 1, min(h_px - 1, int(round((rect.y1 - search_top) * scale))))
+        ocr_h_px = max(1, ocr_y1_px - ocr_y0_px)
+
+        top_px = self._find_valley_y(row_ink, 0, min(h_px - 1, ocr_y0_px + int(ocr_h_px * 0.22)), "top")
+        bot_px = self._find_valley_y(row_ink, max(0, ocr_y1_px - int(ocr_h_px * 0.22)), h_px - 1, "bottom")
+        y_top = search_top + top_px / scale
+        y_bot = search_top + bot_px / scale
+
+        if y_bot <= y_top + 2.0:
+            fallback = self._tighten_vertical_bounds(rect, all_lines, bounds)
+            y_top, y_bot = fallback.y0, fallback.y1
+            top_px = max(0, min(h_px - 1, int(round((y_top - search_top) * scale))))
+            bot_px = max(top_px + 1, min(h_px - 1, int(round((y_bot - search_top) * scale))))
+
+        # Refine horizontal bounds using column ink projection so slightly shifted OCR edges never leave last/first glyph slices.
+        col_ink = ink_map[top_px:max(top_px + 1, bot_px), :].sum(axis=0)
+        ocr_x0_px = max(0, min(w_px - 1, int(round((rect.x0 - unrot_band.x0) * scale))))
+        ocr_x1_px = max(ocr_x0_px + 1, min(w_px - 1, int(round((rect.x1 - unrot_band.x0) * scale))))
+
+        x0_px = max(0, ocr_x0_px - int(round(2.0 * scale)))
+        if x0_px < ocr_x0_px and col_ink[x0_px:ocr_x0_px + 3].any():
+            zero_run = 0
+            pos = ocr_x0_px
+            while pos >= 0:
+                if col_ink[pos] == 0:
+                    zero_run += 1
+                    if zero_run >= 10:
+                        x0_px = min(ocr_x0_px, pos + 7)
+                        break
+                else:
+                    zero_run = 0
+                pos -= 1
+            else:
+                x0_px = 0
+
+        x1_px = min(w_px - 1, ocr_x1_px + int(round(2.0 * scale)))
+        scan_start = max(0, ocr_x1_px - 4)
+        if col_ink[scan_start:].any():
+            zero_run = 0
+            pos = scan_start
+            while pos < w_px:
+                if col_ink[pos] == 0:
+                    zero_run += 1
+                    if zero_run >= 10:
+                        x1_px = max(x1_px, pos - 7)
+                        break
+                else:
+                    zero_run = 0
+                pos += 1
+            else:
+                x1_px = w_px - 1
+
+        clean_x0 = unrot_band.x0 + x0_px / scale
+        clean_x1 = unrot_band.x0 + x1_px / scale
+        clean_rect = (fitz.Rect(clean_x0, y_top, clean_x1, y_bot) & bounds).normalize()
+        if clean_rect.is_empty or clean_rect.width < 1.0 or clean_rect.height < 1.0:
+            return
+
+        # Compute pure background from clean valley rows (zero ink pixels).
+        top_clean = arr[top_px, x0_px:x1_px + 1][~ink_map[top_px, x0_px:x1_px + 1]] if (~ink_map[top_px, x0_px:x1_px + 1]).any() else arr[top_px, x0_px:x1_px + 1]
+        bot_clean = arr[bot_px, x0_px:x1_px + 1][~ink_map[bot_px, x0_px:x1_px + 1]] if (~ink_map[bot_px, x0_px:x1_px + 1]).any() else arr[bot_px, x0_px:x1_px + 1]
+        valley_pixels = np.concatenate([top_clean, bot_clean], axis=0)
+        exact_keys = (
+            (valley_pixels[:, 0].astype(np.int32) << 16)
+            | (valley_pixels[:, 1].astype(np.int32) << 8)
+            | valley_pixels[:, 2].astype(np.int32)
+        )
+        e_vals, e_counts = np.unique(exact_keys, return_counts=True)
+        top_idx = int(np.argmax(e_counts))
+        if e_counts[top_idx] * 4 >= len(valley_pixels):
+            packed = int(e_vals[top_idx])
+            fill_rgb = np.array([(packed >> 16) & 255, (packed >> 8) & 255, packed & 255], dtype=np.float32)
+        else:
+            fill_rgb = np.median(valley_pixels, axis=0).astype(np.float32)
+        spread = float(np.percentile(np.max(np.abs(valley_pixels.astype(np.float32) - fill_rgb), axis=1), 90))
+
+        del page
+        with self._preserve_annots(index) as clean_page:
+            bg_float = (float(fill_rgb[0]) / 255.0, float(fill_rgb[1]) / 255.0, float(fill_rgb[2]) / 255.0)
+            clean_page.add_redact_annot(clean_rect, fill=bg_float, cross_out=False)
+            clean_page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                text=fitz.PDF_REDACT_TEXT_NONE,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+            )
+
+        if spread > 4.0 and bot_px > top_px and x1_px > x0_px:
+            # Gradient/textured scanned background: fill entire clean_rect seamlessly from top/bottom valley columns.
+            patch_w = x1_px - x0_px + 1
+            col_top = np.broadcast_to(np.median(top_clean, axis=0), (patch_w, 3)).astype(np.float32).copy()
+            col_bot = np.broadcast_to(np.median(bot_clean, axis=0), (patch_w, 3)).astype(np.float32).copy()
+            top_band_lo = max(0, top_px - 1)
+            top_band_hi = min(h_px, top_px + 2)
+            bot_band_lo = max(0, bot_px - 1)
+            bot_band_hi = min(h_px, bot_px + 2)
+            for idx_x, x in enumerate(range(x0_px, x1_px + 1)):
+                t_valid = ~ink_map[top_band_lo:top_band_hi, x]
+                if t_valid.any():
+                    col_top[idx_x] = np.median(arr[top_band_lo:top_band_hi, x][t_valid], axis=0)
+                b_valid = ~ink_map[bot_band_lo:bot_band_hi, x]
+                if b_valid.any():
+                    col_bot[idx_x] = np.median(arr[bot_band_lo:bot_band_hi, x][b_valid], axis=0)
+            if patch_w > 2:
+                for col_arr in (col_top, col_bot):
+                    for _ in range(3):
+                        col_arr[1:-1] = 0.25 * col_arr[:-2] + 0.5 * col_arr[1:-1] + 0.25 * col_arr[2:]
+            ys = np.linspace(0.0, 1.0, bot_px - top_px)[:, None, None]
+            full_patch = np.clip(np.rint((1.0 - ys) * col_top[None, :, :] + ys * col_bot[None, :, :]), 0, 255).astype(np.uint8)
+            buf = io.BytesIO()
+            Image.fromarray(full_patch, "RGB").save(buf, format="PNG")
+            self.doc[index].insert_image(clean_rect, stream=buf.getvalue(), keep_proportion=False)
+
+    def change_text(self, index, item, value, size, color, origin=None, direction=(1.0, 0.0)):
+        all_lines = self.lines(index)
+        page = self.doc[index]
+        rect = None
+        tight_rect = None
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        has_image = False
+        if item is not None:
+            rect = fitz.Rect(item["bbox"]).normalize()
+            origin = fitz.Point(item["origin"])
+            direction = item.get("direction", (1.0, 0.0))
+            tight_rect = self._tighten_vertical_bounds(rect, all_lines, bounds)
+            has_image = any(fitz.Rect(info["bbox"]).intersects(tight_rect) for info in page.get_image_info())
+        elif origin is None:
+            raise ValueError("Metnin konumunu sayfa üzerinde seçin.")
+        else:
+            origin = fitz.Point(origin)
+
+        flags = int(item.get("flags", 0)) if item else 0
+        fontfile = _pick_font(flags)
+        text_lines = value.splitlines() if value else []
+        if value and not text_lines:
+            text_lines = [value]
+
+        with self.edit("Metin düzenleme"):
+            del page
+            if item is not None:
+                with self._preserve_annots(index) as clean_page:
+                    clean_page.add_redact_annot(tight_rect, fill=None, cross_out=False)
+                    clean_page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_NONE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                    )
+                if has_image and not tight_rect.is_empty:
+                    self._wipe_scanned_line(index, rect, all_lines, bounds)
+            page = self.doc[index]
+            page = self.doc[index]
+
+            if value:
+                rgb = _hex_to_rgb(color)
+                resource = "Sayfa" + fontfile.stem
+                horizontal = abs(direction[0] - 1.0) < 0.05 and abs(direction[1]) < 0.05
+                if horizontal:
+                    font = fitz.Font(fontfile=str(fontfile))
+                    needed_w = max(font.text_length(line, fontsize=size) for line in text_lines) + 8.0
+                    needed_h = max(1, len(text_lines)) * size * 1.35 + 6.0
+                    bounds = (page.rect * page.derotation_matrix).normalize()
+                    if tight_rect is not None:
+                        x0 = max(bounds.x0 + 2.0, min(tight_rect.x0, bounds.x1 - 24.0))
+                        y0 = max(bounds.y0 + 2.0, min(tight_rect.y0 - 0.5, bounds.y1 - size * 1.2))
+                        x1 = min(bounds.x1 - 4.0, max(tight_rect.x1 + 8.0, x0 + needed_w))
+                        y1 = min(bounds.y1 - 4.0, max(tight_rect.y1 + 4.0, y0 + needed_h))
+                    else:
+                        x0 = max(bounds.x0 + 2.0, min(origin.x, bounds.x1 - 24.0))
+                        y0 = max(bounds.y0 + 2.0, min(origin.y - size * 0.9, bounds.y1 - size * 1.2))
+                        x1 = min(bounds.x1 - 4.0, max(x0 + needed_w, x0 + 180.0))
+                        y1 = min(bounds.y1 - 4.0, y0 + needed_h + 14.0)
+                    box = fitz.Rect(x0, y0, x1, y1)
+                    rc = page.insert_textbox(
+                        box,
+                        value,
+                        fontsize=size,
+                        fontname=resource,
+                        fontfile=str(fontfile),
+                        color=rgb,
+                        lineheight=1.25,
+                    )
+                    if rc < 0:
+                        expanded = fitz.Rect(x0, y0, bounds.x1 - 4.0, bounds.y1 - 4.0)
+                        rc = page.insert_textbox(
+                            expanded,
+                            value,
+                            fontsize=size,
+                            fontname=resource,
+                            fontfile=str(fontfile),
+                            color=rgb,
+                            lineheight=1.25,
+                        )
+                    if rc < 0:
+                        raise ValueError("Metin sayfaya sığmıyor. Yazı boyutunu küçültün veya yeni satır ekleyin.")
+                else:
+                    angle = math.degrees(math.atan2(-direction[1], direction[0]))
+                    page.insert_text(
+                        origin,
+                        value,
+                        fontsize=size,
+                        fontname=resource,
+                        fontfile=str(fontfile),
+                        color=rgb,
+                        lineheight=1.25,
+                        morph=(origin, fitz.Matrix(angle)),
+                    )
+
+    def whiteout(self, index, rect):
+        rect = fitz.Rect(rect).normalize()
+        if rect.width < 2 or rect.height < 2:
+            return
+        with self.edit("Beyaz kapatıcı"):
+            with self._preserve_annots(index) as clean_page:
+                clean_page.add_redact_annot(rect, fill=(1, 1, 1), cross_out=False)
+                clean_page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                )
+            self.doc[index].draw_rect(rect, color=None, fill=(1, 1, 1), overlay=True)
+
+    def highlight(self, index, rect):
+        rect = fitz.Rect(rect).normalize()
+        if rect.width < 2 or rect.height < 2:
+            return
+        with self.edit("Vurgula"):
+            self.doc[index].draw_rect(rect, color=None, fill=(1.0, 0.90, 0.25), fill_opacity=0.38, overlay=True)
+
+    def signature(self, index, point, path):
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        rect = fitz.Rect(point.x, point.y, min(point.x + 135, bounds.x1), min(point.y + 64, bounds.y1))
+        if min(rect.width, rect.height) < 4:
+            raise ValueError("İmzayı sayfanın içine yerleştirin.")
+        with self.edit("İmza"):
+            page.insert_image(rect, filename=str(path), keep_proportion=True)
+
+    def watermark(self, index, text):
+        page = self.doc[index]
+        fontfile = str(_pick_font(0))
+        font = fitz.Font(fontfile=fontfile)
+        rect = (page.rect * page.derotation_matrix).normalize()
+        size = min(54, rect.width * 0.8 / max(1, font.text_length(text, fontsize=1)))
+        center = (rect.tl + rect.br) / 2
+        start = center - fitz.Point(font.text_length(text, fontsize=size) / 2, -size * 0.32)
+        with self.edit("Filigran"):
+            page.insert_text(
+                start,
+                text,
+                fontfile=fontfile,
+                fontname="SayfaWatermark",
+                fontsize=size,
+                color=(0.35, 0.37, 0.45),
+                fill_opacity=0.23,
+                morph=(center, fitz.Matrix(32)),
+            )
+
+    def images(self, index):
+        """Return unrotated embedded image descriptors on page `index`."""
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        page_area = max(1.0, bounds.get_area())
+        has_text = bool(self.lines(index))
+        result = []
+        seen_xrefs = set()
+        for info in page.get_images(full=True):
+            xref = int(info[0])
+            img_w, img_h = int(info[2]), int(info[3])
+            if img_w <= 1 and img_h <= 1:
+                continue
+            if xref in seen_xrefs:
+                continue
+            seen_xrefs.add(xref)
+            rects = page.get_image_rects(xref)
+            for raw in rects:
+                rect = (fitz.Rect(raw).normalize() & bounds).normalize()
+                if rect.is_empty or rect.width < 2.0 or rect.height < 2.0:
+                    continue
+                if has_text and rect.get_area() / page_area > 0.92:
+                    continue
+                result.append({
+                    "kind": "image",
+                    "xref": xref,
+                    "bbox": (rect.x0, rect.y0, rect.x1, rect.y1),
+                    "count": len(rects),
+                })
+        return result
+
+    def drawings(self, index):
+        """Return unrotated vector drawing descriptors on page `index`."""
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        page_area = max(1.0, bounds.get_area())
+        result = []
+        for idx, drawing in enumerate(page.get_drawings()):
+            raw = fitz.Rect(drawing["rect"]).normalize()
+            if raw.width < 0.5 and raw.height < 0.5:
+                continue
+            x0 = max(bounds.x0, min(bounds.x1, raw.x0))
+            y0 = max(bounds.y0, min(bounds.y1, raw.y0))
+            x1 = max(bounds.x0, min(bounds.x1, raw.x1))
+            y1 = max(bounds.y0, min(bounds.y1, raw.y1))
+            rect = fitz.Rect(x0, y0, x1, y1).normalize()
+            if rect.width < 0.5 and rect.height < 0.5:
+                continue
+            if drawing.get("fill") is not None and rect.get_area() / page_area > 0.90:
+                continue
+            result.append({
+                "kind": "drawing",
+                "id": idx,
+                "bbox": (rect.x0, rect.y0, rect.x1, rect.y1),
+                "width": float(drawing.get("width") or 1.0),
+                "has_fill": drawing.get("fill") is not None,
+            })
+        return result
+
+    def delete_image(self, index, xref, rect=None):
+        page = self.doc[index]
+        rects = page.get_image_rects(xref)
+        target = fitz.Rect(rect).normalize() if rect is not None else (fitz.Rect(rects[0]).normalize() if rects else None)
+        del page
+        with self.edit("Görsel silme"):
+            if target is not None and not target.is_empty:
+                with self._preserve_annots(index) as clean_page:
+                    clean_page.add_redact_annot(target, fill=None, cross_out=False)
+                    clean_page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_REMOVE,
+                        text=fitz.PDF_REDACT_TEXT_NONE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                    )
+            else:
+                self.doc[index].delete_image(xref)
+
+    def delete_drawing(self, index, rect, stroke_width=1.0):
+        r = fitz.Rect(rect).normalize()
+        pad = max(2.0, float(stroke_width) * 0.75 + 1.0)
+        target = fitz.Rect(r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad)
+        probe = fitz.Rect(r.x0 - 0.5, r.y0 - 0.5, r.x1 + 0.5, r.y1 + 0.5)
+        before = sum(
+            1
+            for d in self.drawings(index)
+            if fitz.Rect(d["bbox"][0] - 0.5, d["bbox"][1] - 0.5, d["bbox"][2] + 0.5, d["bbox"][3] + 0.5).intersects(probe)
+        )
+        with self.edit("Çizim silme"):
+            with self._preserve_annots(index) as clean_page:
+                clean_page.add_redact_annot(target, fill=None, cross_out=False)
+                clean_page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_NONE,
+                    text=fitz.PDF_REDACT_TEXT_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                )
+            after = sum(
+                1
+                for d in self.drawings(index)
+                if fitz.Rect(d["bbox"][0] - 0.5, d["bbox"][1] - 0.5, d["bbox"][2] + 0.5, d["bbox"][3] + 0.5).intersects(probe)
+            )
+            if before > 0 and after >= before:
+                tight = fitz.Rect(r.x0 - 1.0, r.y0 - 1.0, r.x1 + 1.0, r.y1 + 1.0)
+                with self._preserve_annots(index) as clean_page:
+                    clean_page.add_redact_annot(tight, fill=None, cross_out=False)
+                    clean_page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_NONE,
+                        text=fitz.PDF_REDACT_TEXT_NONE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                    )
+
+    def clean_region(self, index, rect):
+        rect = fitz.Rect(rect).normalize()
+        if rect.width < 2 or rect.height < 2:
+            return
+        bg = self._sample_background(self.doc[index], rect)
+        with self.edit("Bölge temizle"):
+            with self._preserve_annots(index) as clean_page:
+                clean_page.add_redact_annot(rect, fill=bg, cross_out=False)
+                clean_page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                    text=fitz.PDF_REDACT_TEXT_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                )
+            self.doc[index].draw_rect(rect, color=None, fill=bg, overlay=True)
+
+    def insert_image(self, index, rect, image_path):
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        target = (fitz.Rect(rect).normalize() & bounds).normalize()
+        if min(target.width, target.height) < 4:
+            raise ValueError("Görseli sayfanın içine yerleştirin.")
+        src = Path(image_path)
+        stream = None
+        if src.suffix.lower() in (".webp", ".bmp", ".tif", ".tiff"):
+            buf = io.BytesIO()
+            with Image.open(src) as img:
+                mode = "RGBA" if img.mode in ("RGBA", "LA", "PA") else "RGB"
+                img.convert(mode).save(buf, format="PNG")
+            stream = buf.getvalue()
+        del page
+        with self.edit("Görsel ekleme"):
+            if stream is not None:
+                self.doc[index].insert_image(target, stream=stream, keep_proportion=False, overlay=True)
+            else:
+                self.doc[index].insert_image(target, filename=str(src), keep_proportion=False, overlay=True)
+
+    @staticmethod
+    def _dash_spec(width, dashed):
+        if not dashed:
+            return None
+        dash = max(3, round(float(width) * 3))
+        gap = max(2, round(float(width) * 2))
+        return f"[{dash} {gap}] 0"
+
+    def draw_line(self, index, p1, p2, color="#3B82F6", width=2.0, dashed=False):
+        pt1 = fitz.Point(p1)
+        pt2 = fitz.Point(p2)
+        if math.hypot(pt2.x - pt1.x, pt2.y - pt1.y) < 2.0:
+            return
+        rgb = _hex_to_rgb(color)
+        dashes = self._dash_spec(width, dashed)
+        with self.edit("Çizgi ekleme"):
+            self.doc[index].draw_line(
+                pt1,
+                pt2,
+                color=rgb,
+                width=float(width),
+                dashes=dashes,
+                lineCap=1,
+                overlay=True,
+            )
+
+    def draw_rect(self, index, rect, color="#3B82F6", width=2.0, dashed=False, fill_color=None):
+        target = fitz.Rect(rect).normalize()
+        if target.width < 2.0 or target.height < 2.0:
+            return
+        rgb = _hex_to_rgb(color)
+        fill_rgb = _hex_to_rgb(fill_color) if fill_color else None
+        dashes = self._dash_spec(width, dashed)
+        with self.edit("Dikdörtgen ekleme"):
+            self.doc[index].draw_rect(
+                target,
+                color=rgb,
+                fill=fill_rgb,
+                width=float(width),
+                dashes=dashes,
+                overlay=True,
+            )
+
+    def draw_arrow(self, index, p1, p2, color="#3B82F6", width=2.0, dashed=False):
+        pt1 = fitz.Point(p1)
+        pt2 = fitz.Point(p2)
+        dx = pt2.x - pt1.x
+        dy = pt2.y - pt1.y
+        length = math.hypot(dx, dy)
+        if length < 4.0:
+            return
+        ux, uy = dx / length, dy / length
+        head_len = min(length * 0.45, max(10.0, float(width) * 4.5))
+        head_half_w = head_len * 0.45
+        base = fitz.Point(pt2.x - ux * head_len, pt2.y - uy * head_len)
+        left = fitz.Point(base.x - uy * head_half_w, base.y + ux * head_half_w)
+        right = fitz.Point(base.x + uy * head_half_w, base.y - ux * head_half_w)
+        rgb = _hex_to_rgb(color)
+        dashes = self._dash_spec(width, dashed)
+        with self.edit("Ok ekleme"):
+            page = self.doc[index]
+            page.draw_line(
+                pt1,
+                base,
+                color=rgb,
+                width=float(width),
+                dashes=dashes,
+                lineCap=1,
+                overlay=True,
+            )
+            shape = page.new_shape()
+            shape.draw_polyline([pt2, left, right])
+            shape.finish(color=rgb, fill=rgb, closePath=True, width=0.5)
+            shape.commit(overlay=True)
+
+    def save(self, destination):
+        path = Path(destination)
+        with TemporaryDirectory(dir=path.parent) as work:
+            temp = Path(work) / "belge.pdf"
+            self.doc.save(temp, garbage=4, deflate=True, use_objstms=1)
+            temp.replace(path)
+        self.path = path
+        self.saved = self.versions[self.position]

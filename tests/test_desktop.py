@@ -1,0 +1,836 @@
+import os
+import struct
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import numpy as np
+import pymupdf as fitz
+from PIL import Image, ImageDraw, ImageFont
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFontDatabase
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QLabel, QMessageBox
+
+from studio.chrome import RecentStore
+from studio.window import Window, application
+
+
+class DesktopChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = application()
+        QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.window = Window(recent_store=RecentStore(self.root / "recent.json"))
+        self.window.show()
+        self.app.processEvents()
+        self.addCleanup(self.close_window)
+        self.png = self.root / "imza.png"
+        Image.new("RGB", (40, 25), "teal").save(self.png)
+
+    def close_window(self):
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+            self.window.close()
+
+    def wait_for(self, page):
+        deadline = time.monotonic() + 90
+        while page.thread and time.monotonic() < deadline:
+            QTest.qWait(30)
+        self.assertIsNone(page.thread)
+
+    def test_checkbox_actions_on_both_lists(self):
+        for page, section in ((self.window.convert, 1), (self.window.merge, 3)):
+            self.window.navigate(section)
+            page.add_files([self.png] * 4)
+            page.list.setFocus()
+            checks = list(page.checks())
+            checks[0].click()
+            checks[2].click()
+            if page.merge:
+                page.list.setCurrentRow(0)
+                page.move(1)
+                self.assertEqual([c.isChecked() for c in page.checks()], [False, True, True, False])
+            page.select_button.menu().actions()[0].trigger()
+            self.assertEqual(sum(c.isChecked() for c in page.checks()), 2)
+            page.list.setCurrentRow(next(i for i, c in enumerate(page.checks()) if not c.isChecked()))
+            QTest.keyClick(page.list, Qt.Key_Delete)
+            self.assertEqual(page.list.count(), 2)
+            self.assertFalse(any(c.isChecked() for c in page.checks()))
+            QTest.keyClick(page.list, Qt.Key_A, Qt.ControlModifier)
+            self.assertTrue(all(c.isChecked() for c in page.checks()))
+            page.select_button.click()
+            self.assertFalse(any(c.isChecked() for c in page.checks()))
+            page.select_button.click()
+            page.remove_button.click()
+            self.assertEqual(page.list.count(), 0)
+            page.add_files([self.png] * 2)
+            page.clear_files()
+            self.assertEqual(page.stack.currentIndex(), 0)
+            self.assertTrue(self.png.is_file())
+
+    def test_navigation_drop_background_and_merge(self):
+        w = self.window
+        QTest.mouseClick(w.home.quick_buttons[1], Qt.LeftButton)
+        self.assertEqual(w.stack.currentIndex(), 1)
+        QTest.mouseClick(w.toggle, Qt.LeftButton)
+        self.assertFalse(w.expanded)
+        data = QMimeData()
+        data.setUrls([QUrl.fromLocalFile(str(self.png))])
+        enter = QDragEnterEvent(QPoint(10, 10), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+        w.convert.dragEnterEvent(enter)
+        self.assertTrue(enter.isAccepted())
+        event = QDropEvent(QPointF(10, 10), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+        w.convert.dropEvent(event)
+        self.assertEqual(w.convert.list.count(), 1)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.root)):
+            QTest.mouseClick(w.convert.start, Qt.LeftButton)
+        self.wait_for(w.convert)
+        self.assertTrue((self.root / "imza.jpg").is_file(), w.convert.status.text())
+        QTest.mouseClick(w.buttons[3], Qt.LeftButton)
+        target = self.root / "son.pdf"
+        w.merge.add_files([str(self.png), str(self.root / "imza.jpg")])
+        w.merge.list.setCurrentRow(1)
+        w.merge.move(-1)
+        self.assertTrue(w.merge.list.item(0).data(Qt.UserRole).endswith(".jpg"))
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")):
+            QTest.mouseClick(w.merge.start, Qt.LeftButton)
+        self.wait_for(w.merge)
+        with fitz.open(target) as doc:
+            self.assertEqual(len(doc), 2)
+
+    def test_bento_smart_drop_palette_and_toast(self):
+        w = self.window
+        pdf_path = self.root / "akilli.pdf"
+        with fitz.open() as doc:
+            doc.new_page().insert_text((50, 70), "Akıllı Kart")
+            doc.save(pdf_path)
+
+        pdf_mime = QMimeData()
+        pdf_mime.setUrls([QUrl.fromLocalFile(str(pdf_path))])
+        drop_pdf = QDropEvent(QPointF(20, 20), Qt.CopyAction, pdf_mime, Qt.LeftButton, Qt.NoModifier)
+        w.home.drop_card.dropEvent(drop_pdf)
+        self.app.processEvents()
+        self.assertEqual(w.stack.currentIndex(), 2)
+        self.assertIsNotNone(w.editor.model)
+        self.assertEqual(w.editor.model.path, pdf_path)
+
+        w.editor.close_document()
+        w.navigate(0)
+        png_mime = QMimeData()
+        png_mime.setUrls([QUrl.fromLocalFile(str(self.png))])
+        drop_png = QDropEvent(QPointF(20, 20), Qt.CopyAction, png_mime, Qt.LeftButton, Qt.NoModifier)
+        w.home.drop_card.dropEvent(drop_png)
+        self.app.processEvents()
+        self.assertEqual(w.stack.currentIndex(), 1)
+        self.assertEqual(w.convert.list.count(), 1)
+
+        palette = w.create_palette()
+        try:
+            palette.input.setText("Birleştir")
+            self.app.processEvents()
+            self.assertGreaterEqual(palette.results.count(), 1)
+            palette.accept_item(palette.results.item(0))
+            palette._chosen["callback"]()
+            self.assertEqual(w.stack.currentIndex(), 3)
+        finally:
+            palette.close()
+            palette.deleteLater()
+
+        w.notify("İşlem başarıyla tamamlandı", "success")
+        self.app.processEvents()
+        self.assertEqual(len(w.toast.cards), 1)
+
+        self.assertTrue(w.expanded)
+        w.collapse()
+        self.assertFalse(w.expanded)
+        w.collapse()
+        self.assertTrue(w.expanded)
+
+    def test_turkish_text_delete_replace_and_insert(self):
+        for rotation in (0, 90):
+            with self.subTest(rotation=rotation):
+                source = self.root / f"turkce_{rotation}.pdf"
+                with fitz.open() as doc:
+                    page = doc.new_page()
+                    page.insert_text(
+                        (50, 80),
+                        "SİLİNECEK SATIR",
+                        fontfile="C:/Windows/Fonts/segoeui.ttf",
+                        fontname="F1",
+                        fontsize=14,
+                    )
+                    page.insert_text(
+                        (50, 120),
+                        "DEĞİŞECEK METİN",
+                        fontfile="C:/Windows/Fonts/segoeui.ttf",
+                        fontname="F1",
+                        fontsize=14,
+                    )
+                    page.insert_text(
+                        (50, 160),
+                        "KORUNACAK İFADE",
+                        fontfile="C:/Windows/Fonts/segoeui.ttf",
+                        fontname="F1",
+                        fontsize=14,
+                    )
+                    page.insert_text(
+                        (50, 200),
+                        "KAPATILACAK ALAN",
+                        fontfile="C:/Windows/Fonts/segoeui.ttf",
+                        fontname="F1",
+                        fontsize=14,
+                    )
+                    if rotation:
+                        page.set_rotation(rotation)
+                    doc.new_page().insert_text((30, 50), "İkinci Sayfa", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1")
+                    doc.save(source)
+
+                editor = self.window.editor
+                self.window.navigate(2)
+                try:
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                        editor.choose()
+                    self.app.processEvents()
+                    m = editor.model
+
+                    def click_at(x, y):
+                        point = fitz.Point(x, y) * m.doc[editor.index].rotation_matrix
+                        pos = editor.view.mapFromScene(QPointF(point.x, point.y))
+                        QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+
+                    click_at(70, 75)
+                    self.assertIn("SİLİNECEK", editor.text.toPlainText())
+                    QTest.mouseClick(editor.delete_button, Qt.LeftButton)
+                    self.assertNotIn("SİLİNECEK", m.doc[0].get_text())
+                    self.assertIn("DEĞİŞECEK", m.doc[0].get_text())
+
+                    click_at(70, 115)
+                    self.assertIn("DEĞİŞECEK", editor.text.toPlainText())
+                    editor.text.setPlainText("Yeni İçerik ğüşiöçĞÜŞİÖÇ")
+                    editor.size.setValue(16)
+                    editor.set_color("#336699")
+                    self.assertTrue(editor.apply())
+                    text_after_replace = m.doc[0].get_text()
+                    self.assertNotIn("DEĞİŞECEK", text_after_replace)
+                    self.assertIn("Yeni İçerik ğüşiöçĞÜŞİÖÇ", text_after_replace)
+                    self.assertIn("KORUNACAK İFADE", text_after_replace)
+
+                    editor.history(False)
+                    self.assertIn("DEĞİŞECEK", m.doc[0].get_text())
+                    editor.history(True)
+                    self.assertIn("Yeni İçerik", m.doc[0].get_text())
+
+                    editor.place("text")
+                    click_at(90, 240)
+                    editor.text.setPlainText("Eklenen Türkçe ğüşiöçĞÜŞİÖÇ")
+                    self.assertTrue(editor.apply())
+
+                    editor.set_tool("whiteout")
+                    r = fitz.Rect(45, 185, 220, 210) * m.doc[0].rotation_matrix
+                    r = r.normalize()
+                    editor.apply_region(QRectF(r.x0, r.y0, r.width, r.height))
+                    self.assertNotIn("KAPATILACAK", m.doc[0].get_text())
+
+                    editor.set_tool("highlight")
+                    hr = fitz.Rect(45, 145, 210, 168) * m.doc[0].rotation_matrix
+                    hr = hr.normalize()
+                    editor.apply_region(QRectF(hr.x0, hr.y0, hr.width, hr.height))
+
+                    editor.place("signature", str(self.png))
+                    click_at(120, 280)
+                    self.assertTrue(m.doc[0].get_images())
+
+                    with patch.object(QInputDialog, "getText", return_value=("Taslak", True)):
+                        editor.watermark()
+
+                    editor.page_action("rotate")
+                    self.assertEqual(m.doc[0].rotation, (rotation + 90) % 360)
+                    editor.page_action("down")
+                    self.assertEqual(editor.index, 1)
+                    editor.thumbs.setCurrentRow(0)
+                    self.assertIn("İkinci", m.doc[0].get_text())
+                    editor.page_action("delete")
+
+                    dest = self.root / f"duzenlendi_{rotation}.pdf"
+                    with patch.object(QFileDialog, "getSaveFileName", return_value=(str(dest), "")):
+                        self.assertTrue(editor.save())
+
+                    with fitz.open(dest) as doc:
+                        self.assertEqual(len(doc), 1)
+                        final_text = doc[0].get_text()
+                        for expected in ("KORUNACAK İFADE", "Yeni İçerik ğüşiöçĞÜŞİÖÇ", "Eklenen Türkçe ğüşiöçĞÜŞİÖÇ", "Taslak"):
+                            self.assertIn(expected, final_text)
+                        for removed in ("SİLİNECEK", "DEĞİŞECEK", "KAPATILACAK", "İkinci"):
+                            self.assertNotIn(removed, final_text)
+                        self.assertTrue(doc[0].get_images())
+                finally:
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                        editor.close_document()
+
+    def test_editor_close_button_resets_state(self):
+        source = self.root / "kapatma.pdf"
+        with fitz.open() as doc:
+            doc.new_page().insert_text((50, 80), "Kapatma Testi")
+            doc.save(source)
+        editor = self.window.editor
+        self.window.navigate(2)
+        self.assertFalse(editor.close_button.isEnabled())
+        self.assertFalse(editor.save_button.isEnabled())
+        self.assertFalse(editor.floating.isVisible())
+        self.assertEqual(editor.stack.currentIndex(), 0)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+            editor.choose()
+        self.app.processEvents()
+        self.assertIsNotNone(editor.model)
+        self.assertTrue(editor.close_button.isEnabled())
+        self.assertTrue(editor.save_button.isEnabled())
+        self.assertTrue(editor.floating.isVisible())
+        self.assertEqual(editor.stack.currentIndex(), 1)
+        self.assertEqual(editor.thumbs.count(), 1)
+        editor.text.setPlainText("Geçici")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+            QTest.mouseClick(editor.close_button, Qt.LeftButton)
+        self.app.processEvents()
+        self.assertIsNone(editor.model)
+        self.assertEqual(editor.thumbs.count(), 0)
+        self.assertEqual(editor.scene.items(), [])
+        self.assertEqual(editor.text.toPlainText(), "")
+        self.assertFalse(editor.floating.isVisible())
+        self.assertFalse(editor.close_button.isEnabled())
+        self.assertFalse(editor.save_button.isEnabled())
+        self.assertEqual(editor.stack.currentIndex(), 0)
+
+    def test_scanned_ocr_pdf_pixel_delete_and_replace(self):
+        font = ImageFont.truetype("C:/Windows/Fonts/segoeui.ttf", 24)
+        for rotation in (0, 90):
+            with self.subTest(rotation=rotation):
+                scan_img = self.root / f"scan_{rotation}.png"
+                img = Image.new("RGB", (620, 420), (245, 240, 225))
+                draw = ImageDraw.Draw(img)
+                draw.text((50, 50), "TARANMIŞ SİLİNECEK SATIR", fill=(20, 20, 20), font=font)
+                draw.text((50, 140), "TARANMIŞ ÇOK UZUN ESKİ SATIR", fill=(20, 20, 20), font=font)
+                draw.text((50, 240), "KORUNACAK TARAMA", fill=(20, 20, 20), font=font)
+                img.save(scan_img)
+
+                source = self.root / f"ocr_{rotation}.pdf"
+                with fitz.open() as doc:
+                    page = doc.new_page(width=620, height=420)
+                    page.insert_image(page.rect, filename=str(scan_img))
+                    page.insert_text((50, 74), "TARANMIŞ SİLİNECEK SATIR", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=24, render_mode=3)
+                    page.insert_text((50, 164), "TARANMIŞ ÇOK UZUN ESKİ SATIR", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=24, render_mode=3)
+                    page.insert_text((50, 264), "KORUNACAK TARAMA", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=24, render_mode=3)
+                    if rotation:
+                        page.set_rotation(rotation)
+                    doc.save(source)
+
+                editor = self.window.editor
+                self.window.navigate(2)
+                try:
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                        editor.choose()
+                    self.app.processEvents()
+                    m = editor.model
+
+                    def line_rot_rect(needle):
+                        line = next(l for l in m.lines(0) if needle in l["text"])
+                        return (fitz.Rect(line["bbox"]) * m.doc[0].rotation_matrix).normalize()
+
+                    del_rect = line_rot_rect("SİLİNECEK")
+                    rep_rect = line_rot_rect("UZUN ESKİ")
+                    keep_rect = line_rot_rect("KORUNACAK")
+
+                    def click_at(x, y):
+                        point = fitz.Point(x, y) * m.doc[0].rotation_matrix
+                        pos = editor.view.mapFromScene(QPointF(point.x, point.y))
+                        QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+
+                    before_cache_key = editor.current_pixmap.cacheKey()
+                    click_at(110, 65)
+                    self.assertIn("SİLİNECEK", editor.text.toPlainText())
+                    QTest.mouseClick(editor.delete_button, Qt.LeftButton)
+                    self.assertNotEqual(editor.current_pixmap.cacheKey(), before_cache_key)
+                    self.assertNotIn("SİLİNECEK", m.doc[0].get_text())
+
+                    pix_del = m.doc[0].get_pixmap(clip=del_rect, colorspace=fitz.csRGB, alpha=False)
+                    arr_del = np.frombuffer(pix_del.samples, dtype=np.uint8).reshape(pix_del.height, pix_del.width, 3)
+                    self.assertGreater(int(arr_del.min()), 210)
+
+                    click_at(110, 155)
+                    self.assertIn("UZUN ESKİ", editor.text.toPlainText())
+                    editor.text.setPlainText("Kısa ğüşiöç")
+                    self.assertTrue(editor.apply())
+                    self.assertNotIn("UZUN ESKİ", m.doc[0].get_text())
+                    self.assertIn("Kısa ğüşiöç", m.doc[0].get_text())
+
+                    # Tail of the previously long scanned line must be cleared to background colour.
+                    if rotation == 0:
+                        tail_clip = fitz.Rect(rep_rect.x0 + rep_rect.width * 0.65, rep_rect.y0 + 2, rep_rect.x1 - 2, rep_rect.y1 - 2)
+                    else:
+                        tail_clip = fitz.Rect(rep_rect.x0 + 2, rep_rect.y0 + rep_rect.height * 0.65, rep_rect.x1 - 2, rep_rect.y1 - 2)
+                    pix_tail = m.doc[0].get_pixmap(clip=tail_clip, colorspace=fitz.csRGB, alpha=False)
+                    arr_tail = np.frombuffer(pix_tail.samples, dtype=np.uint8).reshape(pix_tail.height, pix_tail.width, 3)
+                    self.assertGreater(int(arr_tail.min()), 210)
+
+                    self.assertIn("KORUNACAK TARAMA", m.doc[0].get_text())
+                    pix_keep = m.doc[0].get_pixmap(clip=keep_rect, colorspace=fitz.csRGB, alpha=False)
+                    arr_keep = np.frombuffer(pix_keep.samples, dtype=np.uint8).reshape(pix_keep.height, pix_keep.width, 3)
+                    self.assertLess(int(arr_keep.min()), 80)
+                finally:
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                        editor.close_document()
+
+    def test_tight_lines_and_exact_background_colors(self):
+        # 1. Düz renkli (beyaz, sarı, koyu) ve birbirine temas eden sıkı satırlı vektör PDF'ler
+        themes = [
+            ("beyaz", (255, 255, 255), (0, 0, 0)),
+            ("sari", (255, 245, 157), (25, 25, 25)),
+            ("koyu", (20, 24, 36), (235, 240, 250)),
+        ]
+        editor = self.window.editor
+        self.window.navigate(2)
+        for name, bg255, fg255 in themes:
+            with self.subTest(theme=name):
+                source = self.root / f"duz_{name}.pdf"
+                bg = tuple(c / 255.0 for c in bg255)
+                fg = tuple(c / 255.0 for c in fg255)
+                with fitz.open() as doc:
+                    page = doc.new_page(width=460, height=280)
+                    page.draw_rect(page.rect, color=None, fill=bg)
+                    page.insert_text((50, 92), "ÜST SATIR gypşç", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=20, color=fg)
+                    page.insert_text((50, 114), "SİLİNECEK ORTA SATIR", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=20, color=fg)
+                    page.insert_text((50, 136), "ALT SATIR İÜĞ", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=20, color=fg)
+                    doc.save(source)
+                try:
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                        editor.choose()
+                    self.app.processEvents()
+                    m = editor.model
+                    mid_line = next(l for l in m.lines(0) if "ORTA SATIR" in l["text"])
+                    mid_rect = fitz.Rect(mid_line["bbox"]).normalize()
+                    # _sample_background tam arka plan modunu 0 hata ile bulmalı
+                    sampled = m._sample_background(m.doc[0], mid_rect)
+                    self.assertEqual(tuple(round(c * 255) for c in sampled), bg255)
+
+                    pt = fitz.Point((mid_rect.x0 + mid_rect.x1) / 2, (mid_rect.y0 + mid_rect.y1) / 2)
+                    pos = editor.view.mapFromScene(QPointF(pt.x, pt.y))
+                    QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+                    self.assertIn("ORTA SATIR", editor.text.toPlainText())
+                    QTest.mouseClick(editor.delete_button, Qt.LeftButton)
+
+                    after_text = m.doc[0].get_text()
+                    self.assertNotIn("ORTA SATIR", after_text)
+                    self.assertIn("ÜST SATIR gypşç", after_text)
+                    self.assertIn("ALT SATIR İÜĞ", after_text)
+
+                    # Silinen orta satırın iç şeridi tam arka plan RGB rengiyle 0 sapma ile eşleşmeli
+                    center_y = (mid_rect.y0 + mid_rect.y1) * 0.5
+                    strip = fitz.Rect(mid_rect.x0 + 2, center_y - 3, mid_rect.x1 - 2, center_y + 3)
+                    pix = m.doc[0].get_pixmap(clip=strip, colorspace=fitz.csRGB, alpha=False)
+                    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+                    max_diff = int(np.abs(arr.astype(np.int32) - np.array(bg255, dtype=np.int32)).max())
+                    self.assertEqual(max_diff, 0)
+                finally:
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                        editor.close_document()
+
+        # 2. Renk geçişli ve dokulu taranmış/OCR'lı PDF (rotation=0 ve rotation=90)
+        rng = np.random.default_rng(7)
+        h, w = 400, 600
+        gy = np.linspace(0, 1, h)[:, None]
+        gx = np.linspace(0, 1, w)[None, :]
+        base = np.zeros((h, w, 3), dtype=np.float32)
+        base[:, :, 0] = 248 - 18 * gy - 8 * gx
+        base[:, :, 1] = 242 - 12 * gy - 5 * gx
+        base[:, :, 2] = 220 + 18 * gy
+        noisy = np.clip(base + rng.normal(0, 1.5, base.shape), 0, 255).astype(np.uint8)
+        img = Image.fromarray(noisy, "RGB")
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.truetype("C:/Windows/Fonts/segoeui.ttf", 22)
+        draw.text((60, 72), "ÜST SATIR gypşç", fill=(20, 20, 20), font=font)
+        draw.text((60, 100), "SİLİNECEK ORTA SATIR", fill=(20, 20, 20), font=font)
+        draw.text((60, 128), "ALT SATIR İÜĞ", fill=(20, 20, 20), font=font)
+        grad_img = self.root / "grad_scan.png"
+        img.save(grad_img)
+
+        for rotation in (0, 90):
+            with self.subTest(gradient_rotation=rotation):
+                source = self.root / f"grad_ocr_{rotation}.pdf"
+                with fitz.open() as doc:
+                    page = doc.new_page(width=w, height=h)
+                    page.insert_image(page.rect, filename=str(grad_img))
+                    page.insert_text((60, 92), "ÜST SATIR gypşç", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=22, render_mode=3)
+                    page.insert_text((60, 120), "SİLİNECEK ORTA SATIR", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=22, render_mode=3)
+                    page.insert_text((60, 148), "ALT SATIR İÜĞ", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=22, render_mode=3)
+                    if rotation:
+                        page.set_rotation(rotation)
+                    doc.save(source)
+                try:
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                        editor.choose()
+                    self.app.processEvents()
+                    m = editor.model
+                    prev_line = next(l for l in m.lines(0) if "ÜST SATIR" in l["text"])
+                    mid_line = next(l for l in m.lines(0) if "ORTA SATIR" in l["text"])
+                    next_line = next(l for l in m.lines(0) if "ALT SATIR" in l["text"])
+                    prev_rot = (fitz.Rect(prev_line["bbox"]) * m.doc[0].rotation_matrix).normalize()
+                    mid_unrot = fitz.Rect(mid_line["bbox"]).normalize()
+                    mid_rot = (mid_unrot * m.doc[0].rotation_matrix).normalize()
+                    next_rot = (fitz.Rect(next_line["bbox"]) * m.doc[0].rotation_matrix).normalize()
+
+                    pt = fitz.Point((mid_unrot.x0 + mid_unrot.x1) / 2, (mid_unrot.y0 + mid_unrot.y1) / 2) * m.doc[0].rotation_matrix
+                    pos = editor.view.mapFromScene(QPointF(pt.x, pt.y))
+                    QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+                    self.assertIn("ORTA SATIR", editor.text.toPlainText())
+                    QTest.mouseClick(editor.delete_button, Qt.LeftButton)
+
+                    after_text = m.doc[0].get_text()
+                    self.assertNotIn("ORTA SATIR", after_text)
+                    self.assertIn("ÜST SATIR gypşç", after_text)
+                    self.assertIn("ALT SATIR İÜĞ", after_text)
+
+                    for neighbor_rect in (prev_rot, next_rot):
+                        npix = m.doc[0].get_pixmap(clip=neighbor_rect, colorspace=fitz.csRGB, alpha=False)
+                        narr = np.frombuffer(npix.samples, dtype=np.uint8).reshape(npix.height, npix.width, 3)
+                        self.assertLess(int(narr.min()), 80)
+
+                    cpix = m.doc[0].get_pixmap(clip=mid_rot, colorspace=fitz.csRGB, alpha=False)
+                    carr = np.frombuffer(cpix.samples, dtype=np.uint8).reshape(cpix.height, cpix.width, 3)
+                    if rotation:
+                        carr = np.rot90(carr, k=rotation // 90)
+                    true_patch = base[int(mid_unrot.y0):int(mid_unrot.y1), int(mid_unrot.x0):int(mid_unrot.x1)]
+                    th, tw = min(carr.shape[0], true_patch.shape[0]), min(carr.shape[1], true_patch.shape[1])
+                    mae = float(np.abs(carr[:th, :tw].astype(float) - true_patch[:th, :tw]).mean())
+                    self.assertLess(mae, 6.0)
+                    self.assertGreater(float(np.median(carr)), 215.0)
+                finally:
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                        editor.close_document()
+
+    def test_horizontal_projection_clears_descenders_without_clipping(self):
+        h, w = 400, 620
+        img = Image.new("RGB", (w, h), (245, 240, 225))
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.truetype("C:/Windows/Fonts/segoeui.ttf", 24)
+        draw.text((50, 60), "ÜST SATIR gpqyşç", fill=(20, 20, 20), font=font)
+        draw.text((50, 96), "ORTA gpqyşç İÜÖĞ", fill=(20, 20, 20), font=font)
+        draw.text((50, 132), "ALT SATIR İÜÖĞ", fill=(20, 20, 20), font=font)
+        scan_path = self.root / "proj_scan.png"
+        img.save(scan_path)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        for rotation in (0, 90):
+            with self.subTest(rotation=rotation):
+                source = self.root / f"proj_ocr_{rotation}.pdf"
+                with fitz.open() as doc:
+                    page = doc.new_page(width=w, height=h)
+                    page.insert_image(page.rect, filename=str(scan_path))
+                    # Deliberately misaligned OCR bboxes (shifted 2pt up) so g/p/q/y/ş/ç tails extend below OCR y1
+                    page.insert_text((50, 82), "ÜST SATIR gpqyşç", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=24, render_mode=3)
+                    page.insert_text((50, 116), "ORTA gpqyşç İÜÖĞ", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=24, render_mode=3)
+                    page.insert_text((50, 152), "ALT SATIR İÜÖĞ", fontfile="C:/Windows/Fonts/segoeui.ttf", fontname="F1", fontsize=24, render_mode=3)
+                    if rotation:
+                        page.set_rotation(rotation)
+                    doc.save(source)
+                try:
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                        editor.choose()
+                    self.app.processEvents()
+                    m = editor.model
+
+                    prev_line = next(l for l in m.lines(0) if "ÜST SATIR" in l["text"])
+                    mid_line = next(l for l in m.lines(0) if "ORTA" in l["text"])
+                    next_line = next(l for l in m.lines(0) if "ALT SATIR" in l["text"])
+
+                    prev_rot = (fitz.Rect(prev_line["bbox"]) * m.doc[0].rotation_matrix).normalize()
+                    next_rot = (fitz.Rect(next_line["bbox"]) * m.doc[0].rotation_matrix).normalize()
+                    # Full visual band of the middle line including descender tails (y=96..126 in unrotated image)
+                    mid_visual_rot = (fitz.Rect(48, 96, 360, 126) * m.doc[0].rotation_matrix).normalize()
+
+                    def dark_count(rect):
+                        pix = m.doc[0].get_pixmap(clip=rect, colorspace=fitz.csRGB, alpha=False)
+                        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+                        return int((arr.min(axis=2) < 80).sum()), int(arr.min())
+
+                    prev_dark_before, _ = dark_count(prev_rot)
+                    next_dark_before, _ = dark_count(next_rot)
+
+                    mid_unrot = fitz.Rect(mid_line["bbox"]).normalize()
+                    pt = fitz.Point((mid_unrot.x0 + mid_unrot.x1) / 2, (mid_unrot.y0 + mid_unrot.y1) / 2) * m.doc[0].rotation_matrix
+                    pos = editor.view.mapFromScene(QPointF(pt.x, pt.y))
+                    QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+                    self.assertIn("ORTA", editor.text.toPlainText())
+                    QTest.mouseClick(editor.delete_button, Qt.LeftButton)
+
+                    after_text = m.doc[0].get_text()
+                    self.assertNotIn("ORTA", after_text)
+                    self.assertIn("ÜST SATIR gpqyşç", after_text)
+                    self.assertIn("ALT SATIR İÜÖĞ", after_text)
+
+                    # Zero descender fragments or grey dots remaining anywhere in middle line's visual band!
+                    mid_dark_after, mid_min_after = dark_count(mid_visual_rot)
+                    self.assertEqual(mid_dark_after, 0)
+                    self.assertGreater(mid_min_after, 215)
+
+                    # Upper and lower lines must remain completely unclipped!
+                    prev_dark_after, prev_min_after = dark_count(prev_rot)
+                    next_dark_after, next_min_after = dark_count(next_rot)
+                    self.assertLess(prev_min_after, 60)
+                    self.assertLess(next_min_after, 60)
+                    self.assertGreaterEqual(prev_dark_after, int(prev_dark_before * 0.95))
+                    self.assertGreaterEqual(next_dark_after, int(next_dark_before * 0.95))
+                finally:
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                        editor.close_document()
+
+    def test_brand_sayfa_and_concept_a_logo(self):
+        w = self.window
+        self.assertEqual(w.windowTitle(), "Sayfa")
+        self.assertFalse(w.windowIcon().isNull())
+
+        root = Path(__file__).resolve().parents[1]
+        logo_png = root / "assets" / "logo.png"
+        app_ico = root / "assets" / "app.ico"
+        self.assertTrue(logo_png.is_file())
+        self.assertTrue(app_ico.is_file())
+        with Image.open(logo_png) as img:
+            self.assertEqual(img.size, (512, 512))
+
+        ico_bytes = app_ico.read_bytes()
+        _, _, count = struct.unpack("<HHH", ico_bytes[:6])
+        dims = {
+            (
+                256 if ico_bytes[6 + i * 16] == 0 else ico_bytes[6 + i * 16],
+                256 if ico_bytes[7 + i * 16] == 0 else ico_bytes[7 + i * 16],
+            )
+            for i in range(count)
+        }
+        self.assertEqual(dims, {(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)})
+
+        dlg = w.create_about_dialog()
+        try:
+            texts = [lbl.text() for lbl in dlg.findChildren(QLabel)]
+            self.assertIn("Sayfa", texts)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+    def test_image_insert_resize_save_delete_and_undo(self):
+        webp_path = self.root / "foto.webp"
+        Image.new("RGB", (120, 80), "#3B82F6").save(webp_path, format="WEBP")
+
+        for rotation in (0, 90):
+            with self.subTest(rotation=rotation):
+                source = self.root / f"img_flow_{rotation}.pdf"
+                with fitz.open() as doc:
+                    page = doc.new_page(width=460, height=580)
+                    page.insert_text(
+                        (50, 80),
+                        "KORUNACAK BELGE METNİ",
+                        fontfile="C:/Windows/Fonts/segoeui.ttf",
+                        fontname="F1",
+                        fontsize=15,
+                    )
+                    if rotation:
+                        page.set_rotation(rotation)
+                    doc.save(source)
+
+                editor = self.window.editor
+                self.window.navigate(2)
+                try:
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                        editor.choose()
+                    self.app.processEvents()
+
+                    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(webp_path), "")):
+                        editor.activate_tool("image")
+                    self.app.processEvents()
+                    self.assertIsNotNone(editor.image_placer)
+                    self.assertTrue(editor.draw_bar.isVisible())
+
+                    # Canlı çerçeveyi taşı ve köşesinden orantılı boyutlandır
+                    orig = editor.image_placer.scene_rect()
+                    start_pt = editor.view.mapFromScene(orig.bottomRight())
+                    end_pt = editor.view.mapFromScene(orig.bottomRight() + QPointF(45, 30))
+                    QTest.mousePress(editor.view.viewport(), Qt.LeftButton, pos=start_pt)
+                    QTest.mouseMove(editor.view.viewport(), pos=end_pt)
+                    QTest.mouseRelease(editor.view.viewport(), Qt.LeftButton, pos=end_pt)
+                    self.app.processEvents()
+                    resized = editor.image_placer.scene_rect()
+                    self.assertGreater(resized.width(), orig.width())
+                    self.assertAlmostEqual(resized.width() / resized.height(), orig.width() / orig.height(), delta=0.05)
+
+                    self.assertTrue(editor.confirm_image_placement())
+                    self.assertIsNone(editor.image_placer)
+                    self.assertEqual(len(editor.model.images(0)), 1)
+
+                    dest = self.root / f"img_saved_{rotation}.pdf"
+                    with patch.object(QFileDialog, "getSaveFileName", return_value=(str(dest), "")):
+                        self.assertTrue(editor.save())
+                    with fitz.open(dest) as saved_doc:
+                        self.assertEqual(len(saved_doc[0].get_images(full=True)), 1)
+                        self.assertIn("KORUNACAK BELGE METNİ", saved_doc[0].get_text())
+
+                    # Hover -> kesikli vurgu, ardından tıkla -> Delete ile metne dokunmadan sil
+                    img_box = fitz.Rect(editor.model.images(0)[0]["bbox"])
+                    center_scene = fitz.Point((img_box.x0 + img_box.x1) * 0.5, (img_box.y0 + img_box.y1) * 0.5) * editor.model.doc[0].rotation_matrix
+                    editor.on_canvas_hover(QPointF(center_scene.x, center_scene.y))
+                    self.assertIsNotNone(editor.hover_outline)
+                    self.assertEqual(editor.hover_outline.pen().style(), Qt.DashLine)
+
+                    vp_pos = editor.view.mapFromScene(QPointF(center_scene.x, center_scene.y))
+                    QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=vp_pos)
+                    self.assertIsNotNone(editor.selected_object)
+                    self.assertEqual(editor.selected_object["kind"], "image")
+
+                    QTest.keyClick(editor, Qt.Key_Delete)
+                    self.app.processEvents()
+                    self.assertEqual(len(editor.model.images(0)), 0)
+                    self.assertIn("KORUNACAK BELGE METNİ", editor.model.doc[0].get_text())
+
+                    # Ctrl+Z ile geri al
+                    editor.history(False)
+                    self.assertEqual(len(editor.model.images(0)), 1)
+                    self.assertIn("KORUNACAK BELGE METNİ", editor.model.doc[0].get_text())
+                finally:
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                        editor.close_document()
+
+    def test_draw_line_rect_arrow_hover_delete_and_undo(self):
+        source = self.root / "draw_flow.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=500, height=620)
+            page.insert_text(
+                (50, 70),
+                "ÇİZİM TEST METNİ",
+                fontfile="C:/Windows/Fonts/segoeui.ttf",
+                fontname="F1",
+                fontsize=15,
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                editor.choose()
+            self.app.processEvents()
+
+            # 1. Çizgi aracı + Shift ile yatay kilitleme + kesikli
+            editor.activate_tool("line")
+            self.assertTrue(editor.draw_bar.isVisible())
+            editor.draw_bar.set_stroke_color("#EF4444")
+            editor.draw_bar.width_spin.setValue(4)
+            editor.draw_bar.dashed_btn.setChecked(True)
+            p1 = editor.view.mapFromScene(QPointF(60, 140))
+            p2 = editor.view.mapFromScene(QPointF(260, 152))
+            QTest.mousePress(editor.view.viewport(), Qt.LeftButton, Qt.ShiftModifier, pos=p1)
+            QTest.mouseMove(editor.view.viewport(), pos=p2)
+            QTest.mouseRelease(editor.view.viewport(), Qt.LeftButton, Qt.ShiftModifier, pos=p2)
+            self.app.processEvents()
+
+            # 2. Dikdörtgen / Çerçeve (dolgulu)
+            editor.activate_tool("rect")
+            editor.draw_bar.set_stroke_color("#10B981")
+            editor.draw_bar.width_spin.setValue(2)
+            editor.draw_bar.dashed_btn.setChecked(False)
+            editor.draw_bar.set_fill_color("#3B82F6")
+            editor.apply_shape(QPointF(60, 190), QPointF(220, 270))
+
+            # 3. Ok aracı
+            editor.activate_tool("arrow")
+            editor.draw_bar.set_stroke_color("#F59E0B")
+            editor.draw_bar.width_spin.setValue(3)
+            editor.apply_shape(QPointF(60, 320), QPointF(240, 320))
+
+            drawings = editor.model.drawings(0)
+            self.assertGreaterEqual(len(drawings), 4)
+            # İlk çizgi Shift ile yatay kilitlendiği için y0 == y1 olmalı
+            line_box = fitz.Rect(drawings[0]["bbox"])
+            self.assertAlmostEqual(line_box.y0, line_box.y1, delta=0.5)
+
+            dest = self.root / "draw_saved.pdf"
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(dest), "")):
+                self.assertTrue(editor.save())
+            with fitz.open(dest) as saved_doc:
+                self.assertGreaterEqual(len(saved_doc[0].get_drawings()), 4)
+                self.assertIn("ÇİZİM TEST METNİ", saved_doc[0].get_text())
+
+            # Seçim aracına dön, çizgiye hover & tıkla & sil, metin korunmalı
+            editor.activate_tool("select")
+            line_mid = QPointF((line_box.x0 + line_box.x1) * 0.5, line_box.y0)
+            editor.on_canvas_hover(line_mid)
+            self.assertIsNotNone(editor.hover_outline)
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=editor.view.mapFromScene(line_mid))
+            self.assertIsNotNone(editor.selected_object)
+            self.assertEqual(editor.selected_object["kind"], "drawing")
+
+            count_before = len(editor.model.drawings(0))
+            editor.delete_selected()
+            self.assertEqual(len(editor.model.drawings(0)), count_before - 1)
+            self.assertIn("ÇİZİM TEST METNİ", editor.model.doc[0].get_text())
+
+            # Ctrl+Z ile geri al
+            editor.history(False)
+            self.assertEqual(len(editor.model.drawings(0)), count_before)
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+    def test_clean_region_on_scanned_pdf(self):
+        bg255 = (242, 236, 220)
+        img = Image.new("RGB", (460, 320), bg255)
+        draw = ImageDraw.Draw(img)
+        draw.line([(60, 180), (300, 180)], fill=(15, 15, 15), width=6)
+        scan_path = self.root / "stained_scan.png"
+        img.save(scan_path)
+
+        source = self.root / "stained.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=460, height=320)
+            page.insert_image(page.rect, filename=str(scan_path))
+            page.insert_text(
+                (60, 90),
+                "KORUNACAK TARAMA METNİ",
+                fontfile="C:/Windows/Fonts/segoeui.ttf",
+                fontname="F1",
+                fontsize=18,
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+                editor.choose()
+            self.app.processEvents()
+
+            editor.activate_tool("clean_region")
+            editor.apply_region(QRectF(55, 170, 250, 22))
+            self.app.processEvents()
+
+            self.assertIn("KORUNACAK TARAMA METNİ", editor.model.doc[0].get_text())
+            pix = editor.model.doc[0].get_pixmap(clip=fitz.Rect(65, 174, 290, 186), colorspace=fitz.csRGB, alpha=False)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+            self.assertGreater(int(arr.min()), 200)
+
+            # Geri al (Ctrl+Z)
+            editor.history(False)
+            pix_undo = editor.model.doc[0].get_pixmap(clip=fitz.Rect(65, 174, 290, 186), colorspace=fitz.csRGB, alpha=False)
+            arr_undo = np.frombuffer(pix_undo.samples, dtype=np.uint8).reshape(pix_undo.height, pix_undo.width, 3)
+            self.assertLess(int(arr_undo.min()), 50)
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+
+if __name__ == "__main__":
+    unittest.main()
