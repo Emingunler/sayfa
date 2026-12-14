@@ -9,6 +9,9 @@ Get-Process | Where-Object { $_.ProcessName -match '^(Sayfa|StudioPDF)$' } | Sto
 $buildWork = Join-Path $PSScriptRoot 'build\Sayfa'
 if (Test-Path $buildWork) { Remove-Item -Recurse -Force $buildWork }
 
+$distTarget = Join-Path $PSScriptRoot $DistDir
+if (Test-Path $distTarget) { Remove-Item -Recurse -Force $distTarget }
+
 if (-not $WriterRoot) {
     $WriterRoot = @("$env:ProgramFiles\LibreOffice", "$env:TEMP\StudioPDF-Writer-25.2.7") |
         Where-Object { Test-Path (Join-Path $_ 'program\soffice.com') } | Select-Object -First 1
@@ -25,21 +28,6 @@ if ($WriterRoot) {
     throw 'LibreOffice klasörünü -WriterRoot ile belirtin.'
 }
 
-$iconPath = Join-Path $PSScriptRoot 'assets\app.ico'
-$logoPath = Join-Path $PSScriptRoot 'assets\logo.png'
-$parameters = @('--noconsole','--onefile',"--icon=$iconPath",'--name=Sayfa','--noconfirm',
-    "--add-data=$iconPath;assets","--add-data=$logoPath;assets",'--add-data',"$writerZip;.",
-    '--collect-data=imageio_ffmpeg','--collect-data=pypandoc','--collect-all=pillow_heif',
-    '--hidden-import=PySide6.QtSvg','--hidden-import=pyarrow.parquet','--hidden-import=openpyxl','--hidden-import=xlrd',
-    '--hidden-import=lxml.etree','--hidden-import=lxml._elementpath','--hidden-import=docx',
-    '--hidden-import=PIL.AvifImagePlugin','--copy-metadata=py7zr','--log-level=WARN')
-foreach ($module in @('cv2','torch','torchvision','torchaudio','tensorflow','jax','sklearn',
-    'scipy','matplotlib','numba','IPython','jupyter','pytest','tkinter','PyQt5','PyQt6',
-    'PySide2','PySide6.QtWebEngineCore','PySide6.QtWebEngineWidgets','PySide6.QtQml','PySide6.QtQuick',
-    'fastapi','uvicorn','webview','flask','django','pymupdf_layout','pymupdf4llm','pdf2docx',
-    'huggingface_hub','sqlalchemy','tables','fsspec','pyarrow.flight','pyarrow.cuda','pyspark',
-    'boto3','distributed','dask','sphinx','transformers','notebook','setuptools.tests')) {
-    $parameters += "--exclude-module=$module"
-}
-& $python -m PyInstaller @parameters --distpath $DistDir --specpath build main.py
+$specPath = Join-Path $PSScriptRoot 'Sayfa.spec'
+& $python -m PyInstaller --clean --noconfirm --distpath $DistDir --workpath $buildWork $specPath
 exit $LASTEXITCODE
