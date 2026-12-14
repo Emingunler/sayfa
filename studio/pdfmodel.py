@@ -13,14 +13,114 @@ from PIL import Image
 import pymupdf as fitz
 
 
-def _pick_font(flags=0):
+FONT_FAMILIES = ("Segoe UI", "Calibri", "Arial", "Times New Roman", "Consolas")
+
+_FONT_MAP = {
+    "Segoe UI": {
+        (False, False): "segoeui.ttf",
+        (True, False): "segoeuib.ttf",
+        (False, True): "segoeuii.ttf",
+        (True, True): "segoeuiz.ttf",
+    },
+    "Calibri": {
+        (False, False): "calibri.ttf",
+        (True, False): "calibrib.ttf",
+        (False, True): "calibrii.ttf",
+        (True, True): "calibriz.ttf",
+    },
+    "Arial": {
+        (False, False): "arial.ttf",
+        (True, False): "arialbd.ttf",
+        (False, True): "ariali.ttf",
+        (True, True): "arialbi.ttf",
+    },
+    "Times New Roman": {
+        (False, False): "times.ttf",
+        (True, False): "timesbd.ttf",
+        (False, True): "timesi.ttf",
+        (True, True): "timesbi.ttf",
+    },
+    "Consolas": {
+        (False, False): "consola.ttf",
+        (True, False): "consolab.ttf",
+        (False, True): "consolai.ttf",
+        (True, True): "consolaz.ttf",
+    },
+}
+
+_BOLD_STEMS = ("arialbd", "timesbd", "calibrib", "segoeuib", "consolab", "courbd", "georgiab", "cambriab", "tahomabd")
+_ITALIC_STEMS = ("ariali", "arialbi", "timesi", "timesbi", "calibrii", "calibriz", "segoeuii", "segoeuiz", "consolai", "consolaz", "couri", "courbi", "georgiai", "georgiaz", "cambriai", "cambriaz")
+
+
+def detect_font_style(font_name: str = "", flags: int = 0) -> dict:
+    """PyMuPDF flags ve font adından Türkçe destekli aile, kalın ve italik bilgisini çıkarır."""
+    raw = (font_name or "").strip()
+    lower = raw.lower()
+    if "+" in lower:
+        lower = lower.split("+", 1)[1]
+    stem = Path(lower).stem
+
+    bold = bool(flags & 16) or any(
+        tok in lower for tok in ("bold", "black", "heavy", "demi", "semibold", "extrabold")
+    ) or stem in _BOLD_STEMS or stem.endswith("bi") or stem.endswith("bd")
+
+    italic = bool(flags & 2) or any(
+        tok in lower for tok in ("italic", "oblique", "slanted")
+    ) or stem in _ITALIC_STEMS or stem.endswith("bi") or stem in ("segoeuiz", "calibriz", "consolaz", "georgiaz", "cambriaz")
+
+    is_mono = bool(flags & 8) or any(
+        tok in lower for tok in ("consola", "courier", "cour", "mono", "code", "menlo", "fira")
+    )
+    is_serif = bool(flags & 4) or any(
+        tok in lower for tok in ("times", "serif", "georgia", "cambria", "garamond", "palatino", "minion")
+    )
+
+    if is_mono:
+        family = "Consolas"
+    elif is_serif:
+        family = "Times New Roman"
+    elif "calibri" in lower:
+        family = "Calibri"
+    elif "arial" in lower or "helvetica" in lower:
+        family = "Arial"
+    else:
+        family = "Segoe UI"
+
+    return {"family": family, "bold": bold, "italic": italic}
+
+
+def _pick_font(flags=0, font_name="", family=None, bold=None, italic=None):
+    detected = detect_font_style(font_name, flags)
+    chosen_family = family if family in _FONT_MAP else detected["family"]
+    is_bold = detected["bold"] if bold is None else bool(bold)
+    is_italic = detected["italic"] if italic is None else bool(italic)
+
     fonts_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
-    variants = {0: "segoeui.ttf", 2: "segoeuii.ttf", 16: "segoeuib.ttf", 18: "segoeuiz.ttf"}
-    candidate = fonts_dir / variants.get(flags & 18, "segoeui.ttf")
-    if candidate.is_file():
-        return candidate
-    for fallback in ("segoeui.ttf", "arial.ttf", "calibri.ttf", "tahoma.ttf"):
-        path = fonts_dir / fallback
+    family_files = _FONT_MAP.get(chosen_family, _FONT_MAP["Segoe UI"])
+    candidates = [
+        family_files.get((is_bold, is_italic)),
+        family_files.get((is_bold, False)),
+        family_files.get((False, is_italic)),
+        family_files.get((False, False)),
+        "segoeui.ttf",
+        "arial.ttf",
+        "calibri.ttf",
+        "tahoma.ttf",
+    ]
+    for name in candidates:
+        if not name:
+            continue
+        path = fonts_dir / name
+        if path.is_file():
+            return path
+
+    linux_fallbacks = (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf" if chosen_family == "Consolas"
+             else "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf" if chosen_family == "Times New Roman"
+             else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    )
+    for path in linux_fallbacks:
         if path.is_file():
             return path
     raise FileNotFoundError("Türkçe karakter destekli sistem yazı tipi bulunamadı.")
@@ -104,11 +204,66 @@ class PdfModel:
                     "origin": tuple(dominant.get("origin", (line["bbox"][0], line["bbox"][3]))),
                     "font": dominant.get("font", ""),
                     "direction": tuple(line.get("dir", (1.0, 0.0))),
+                    "spans": [
+                        {
+                            "text": s["text"],
+                            "bbox": tuple(s["bbox"]),
+                            "size": float(s["size"]),
+                            "color": int(s["color"]),
+                            "flags": int(s.get("flags", 0)),
+                            "origin": tuple(s.get("origin", (s["bbox"][0], s["bbox"][3]))),
+                            "font": s.get("font", ""),
+                        }
+                        for s in spans
+                    ],
                 })
         return result
 
     def spans(self, index):
         return self.lines(index)
+
+    def span_at(self, index, point, line=None):
+        """Verilen PDF koordinatındaki span stil, punto ve renk bilgilerini döndürür."""
+        pt = fitz.Point(point)
+        if line is None:
+            all_lines = self.lines(index)
+            hits = [item for item in all_lines if pt in fitz.Rect(item["bbox"])]
+            if not hits:
+                return None
+            line = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
+
+        spans = line.get("spans") or []
+        hit_spans = [s for s in spans if pt in fitz.Rect(s["bbox"]) and s.get("text", "").strip()]
+        chosen = (
+            min(hit_spans, key=lambda s: fitz.Rect(s["bbox"]).get_area())
+            if hit_spans
+            else None
+        )
+        if chosen is None:
+            chosen = line
+        style = detect_font_style(chosen.get("font", ""), int(chosen.get("flags", 0)))
+        color_int = int(chosen.get("color", 0))
+        return {
+            "text": line["text"],
+            "bbox": tuple(line["bbox"]),
+            "size": float(chosen.get("size", line["size"])),
+            "color": color_int,
+            "color_hex": f"#{color_int & 0xffffff:06x}",
+            "flags": int(chosen.get("flags", 0)),
+            "font": chosen.get("font", ""),
+            "family": style["family"],
+            "bold": style["bold"],
+            "italic": style["italic"],
+        }
+
+    def recommended_font_size(self, index):
+        """Sayfa boyutuna orantılı başlangıç puntosunu (A4 için ~12 pt) hesaplar."""
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        diag = math.hypot(bounds.width, bounds.height)
+        raw = 12.0 * (diag / 1031.0)
+        clamped = max(8.0, min(48.0, raw))
+        return round(clamped * 2.0) / 2.0
 
     @contextmanager
     def _preserve_annots(self, index):
@@ -415,7 +570,20 @@ class PdfModel:
             Image.fromarray(full_patch, "RGB").save(buf, format="PNG")
             self.doc[index].insert_image(clean_rect, stream=buf.getvalue(), keep_proportion=False)
 
-    def change_text(self, index, item, value, size, color, origin=None, direction=(1.0, 0.0)):
+    def change_text(
+        self,
+        index,
+        item,
+        value,
+        size,
+        color,
+        origin=None,
+        direction=(1.0, 0.0),
+        font_family=None,
+        bold=None,
+        italic=None,
+        auto_fit=True,
+    ):
         all_lines = self.lines(index)
         page = self.doc[index]
         rect = None
@@ -434,10 +602,13 @@ class PdfModel:
             origin = fitz.Point(origin)
 
         flags = int(item.get("flags", 0)) if item else 0
-        fontfile = _pick_font(flags)
+        font_name = item.get("font", "") if item else ""
+        fontfile = _pick_font(flags, font_name, family=font_family, bold=bold, italic=italic)
         text_lines = value.splitlines() if value else []
         if value and not text_lines:
             text_lines = [value]
+
+        applied_size = float(size)
 
         with self.edit("Metin düzenleme"):
             del page
@@ -451,50 +622,122 @@ class PdfModel:
                 if has_image and not tight_rect.is_empty:
                     self._wipe_scanned_line(index, rect, all_lines, bounds)
             page = self.doc[index]
-            page = self.doc[index]
 
             if value:
                 rgb = _hex_to_rgb(color)
-                resource = "Sayfa" + fontfile.stem
+                resource = f"Sayfa_{fontfile.stem}"
                 horizontal = abs(direction[0] - 1.0) < 0.05 and abs(direction[1]) < 0.05
                 if horizontal:
                     font = fitz.Font(fontfile=str(fontfile))
-                    needed_w = max(font.text_length(line, fontsize=size) for line in text_lines) + 8.0
-                    needed_h = max(1, len(text_lines)) * size * 1.35 + 6.0
                     bounds = (page.rect * page.derotation_matrix).normalize()
                     if tight_rect is not None:
                         x0 = max(bounds.x0 + 2.0, min(tight_rect.x0, bounds.x1 - 24.0))
-                        y0 = max(bounds.y0 + 2.0, min(tight_rect.y0 - 0.5, bounds.y1 - size * 1.2))
-                        x1 = min(bounds.x1 - 4.0, max(tight_rect.x1 + 8.0, x0 + needed_w))
+                        y0 = max(bounds.y0 + 2.0, min(tight_rect.y0 - 0.5, bounds.y1 - float(size) * 1.2))
+
+                        right_limit = bounds.x1 - 4.0
+                        for other in all_lines:
+                            o = fitz.Rect(other["bbox"]).normalize()
+                            if o.x0 > tight_rect.x1 - 2.0 and min(tight_rect.y1, o.y1) - max(tight_rect.y0, o.y0) > 2.0:
+                                right_limit = min(right_limit, o.x0 - 4.0)
+                        right_limit = max(x0 + 24.0, right_limit)
+
+                        target_w = min(right_limit - x0, max(tight_rect.width + 6.0, 24.0))
+                        fit_size = float(size)
+                        if auto_fit:
+                            while fit_size > 6.0:
+                                w_req = max(font.text_length(line, fontsize=fit_size) for line in text_lines) + 4.0
+                                if w_req <= target_w:
+                                    break
+                                fit_size = max(6.0, fit_size - 0.5)
+
+                        needed_w = max(font.text_length(line, fontsize=fit_size) for line in text_lines) + 8.0
+                        needed_h = max(1, len(text_lines)) * fit_size * 1.35 + 6.0
+                        x1 = min(right_limit, max(x0 + target_w, x0 + needed_w))
                         y1 = min(bounds.y1 - 4.0, max(tight_rect.y1 + 4.0, y0 + needed_h))
-                    else:
-                        x0 = max(bounds.x0 + 2.0, min(origin.x, bounds.x1 - 24.0))
-                        y0 = max(bounds.y0 + 2.0, min(origin.y - size * 0.9, bounds.y1 - size * 1.2))
-                        x1 = min(bounds.x1 - 4.0, max(x0 + needed_w, x0 + 180.0))
-                        y1 = min(bounds.y1 - 4.0, y0 + needed_h + 14.0)
-                    box = fitz.Rect(x0, y0, x1, y1)
-                    rc = page.insert_textbox(
-                        box,
-                        value,
-                        fontsize=size,
-                        fontname=resource,
-                        fontfile=str(fontfile),
-                        color=rgb,
-                        lineheight=1.25,
-                    )
-                    if rc < 0:
-                        expanded = fitz.Rect(x0, y0, bounds.x1 - 4.0, bounds.y1 - 4.0)
+
+                        box = fitz.Rect(x0, y0, x1, y1)
                         rc = page.insert_textbox(
-                            expanded,
+                            box,
                             value,
-                            fontsize=size,
+                            fontsize=fit_size,
                             fontname=resource,
                             fontfile=str(fontfile),
                             color=rgb,
                             lineheight=1.25,
                         )
-                    if rc < 0:
-                        raise ValueError("Metin sayfaya sığmıyor. Yazı boyutunu küçültün veya yeni satır ekleyin.")
+                        while rc < 0 and auto_fit and fit_size > 6.0:
+                            fit_size = max(6.0, fit_size - 0.5)
+                            needed_h = max(1, len(text_lines)) * fit_size * 1.35 + 6.0
+                            box = fitz.Rect(x0, y0, x1, min(bounds.y1 - 4.0, max(y1, y0 + needed_h)))
+                            rc = page.insert_textbox(
+                                box,
+                                value,
+                                fontsize=fit_size,
+                                fontname=resource,
+                                fontfile=str(fontfile),
+                                color=rgb,
+                                lineheight=1.25,
+                            )
+                        if rc < 0:
+                            expanded = fitz.Rect(x0, y0, right_limit, bounds.y1 - 4.0)
+                            rc = page.insert_textbox(
+                                expanded,
+                                value,
+                                fontsize=fit_size,
+                                fontname=resource,
+                                fontfile=str(fontfile),
+                                color=rgb,
+                                lineheight=1.25,
+                            )
+                        if rc < 0:
+                            raise ValueError("Metin sayfaya sığmıyor. Yazı boyutunu küçültün veya yeni satır ekleyin.")
+                        applied_size = fit_size
+                    else:
+                        right_margin = max(16.0, min(40.0, bounds.width * 0.04))
+                        x0 = max(bounds.x0 + 2.0, min(origin.x, bounds.x1 - 28.0))
+                        y0 = max(bounds.y0 + 2.0, min(origin.y - float(size) * 0.9, bounds.y1 - float(size) * 1.2))
+                        x1 = max(x0 + 24.0, bounds.x1 - right_margin)
+                        fit_size = float(size)
+                        needed_h = max(1, len(text_lines)) * fit_size * 1.35 + 18.0
+                        y1 = min(bounds.y1 - 4.0, y0 + needed_h)
+                        box = fitz.Rect(x0, y0, x1, y1)
+                        rc = page.insert_textbox(
+                            box,
+                            value,
+                            fontsize=fit_size,
+                            fontname=resource,
+                            fontfile=str(fontfile),
+                            color=rgb,
+                            lineheight=1.25,
+                        )
+                        while rc < 0 and auto_fit and fit_size > 6.0:
+                            fit_size = max(6.0, fit_size - 0.5)
+                            needed_h = max(1, len(text_lines)) * fit_size * 1.35 + 18.0
+                            y1 = min(bounds.y1 - 4.0, max(y1, y0 + needed_h))
+                            box = fitz.Rect(x0, y0, x1, y1)
+                            rc = page.insert_textbox(
+                                box,
+                                value,
+                                fontsize=fit_size,
+                                fontname=resource,
+                                fontfile=str(fontfile),
+                                color=rgb,
+                                lineheight=1.25,
+                            )
+                        if rc < 0:
+                            expanded = fitz.Rect(x0, y0, x1, bounds.y1 - 4.0)
+                            rc = page.insert_textbox(
+                                expanded,
+                                value,
+                                fontsize=fit_size,
+                                fontname=resource,
+                                fontfile=str(fontfile),
+                                color=rgb,
+                                lineheight=1.25,
+                            )
+                        if rc < 0:
+                            raise ValueError("Metin sayfaya sığmıyor. Yazı boyutunu küçültün veya yeni satır ekleyin.")
+                        applied_size = fit_size
                 else:
                     angle = math.degrees(math.atan2(-direction[1], direction[0]))
                     page.insert_text(
@@ -507,6 +750,7 @@ class PdfModel:
                         lineheight=1.25,
                         morph=(origin, fitz.Matrix(angle)),
                     )
+        return applied_size
 
     def whiteout(self, index, rect):
         rect = fitz.Rect(rect).normalize()

@@ -3,10 +3,11 @@ import math
 from pathlib import Path
 
 import pymupdf as fitz
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QIcon, QImage, QKeySequence, QPainter,
-                           QPen, QPixmap, QPolygonF, QShortcut)
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QDoubleSpinBox, QFileDialog,
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QIcon, QImage,
+                           QKeySequence, QPainter, QPen, QPixmap, QPolygonF,
+                           QShortcut)
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFrame, QGraphicsDropShadowEffect, QGraphicsLineItem,
                                QGraphicsObject, QGraphicsPolygonItem, QGraphicsScene,
                                QGraphicsView, QHBoxLayout, QInputDialog, QLineEdit,
@@ -14,10 +15,11 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QDoubleSpinBox, QFileDia
                                QPushButton, QScrollArea, QSpinBox, QSplitter,
                                QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from .design import button, label, refresh_widget_icons, svg_icon, tool_button
+from .design import (button, default_downloads_dir, label, refresh_widget_icons,
+                     svg_icon, tool_button, unique_numbered_path)
 from .files import dropped_paths
 from .i18n import tr
-from .pdfmodel import PdfModel
+from .pdfmodel import FONT_FAMILIES, PdfModel
 from .theme import get_palette_tokens
 
 
@@ -504,6 +506,7 @@ class Editor(QWidget):
         self.index = 0
         self.selected = self.anchor = self.placement = None
         self.selected_object = None
+        self._size_manual_lock = False
         self.outline = None
         self.hover_outline = None
         self.image_placer = None
@@ -513,6 +516,8 @@ class Editor(QWidget):
         self.page_images = []
         self.page_drawings = []
         self.current_pixmap = QPixmap()
+        self.downloads_dir = default_downloads_dir()
+        self.last_saved_dir = None
         self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
@@ -529,9 +534,11 @@ class Editor(QWidget):
         top.addStretch()
         self.open_button = button(tr("open_pdf"), self.choose, icon_name="folder")
         self.close_button = button(tr("close_pdf"), self.close_document, icon_name="close")
-        self.save_button = button(tr("save_as"), self.save, "primary", icon_name="save")
+        self.download_button = button(tr("download_btn"), self.quick_download, "primary", icon_name="download")
+        self.save_button = button(tr("save_as"), self.save, icon_name="save")
         top.addWidget(self.open_button)
         top.addWidget(self.close_button)
+        top.addWidget(self.download_button)
         top.addWidget(self.save_button)
         layout.addLayout(top)
 
@@ -681,6 +688,34 @@ class Editor(QWidget):
         self.text.setFixedHeight(92)
         props.addWidget(self.text)
 
+        font_row = QHBoxLayout()
+        font_row.setSpacing(6)
+        self.font_family = QComboBox()
+        self.font_family.addItems(list(FONT_FAMILIES))
+        self.font_family.setAccessibleName(tr("font_family_acc"))
+        font_row.addWidget(self.font_family, 1)
+
+        self.bold_btn = QPushButton("B")
+        self.bold_btn.setObjectName("swatchBtn")
+        self.bold_btn.setCheckable(True)
+        self.bold_btn.setFixedSize(32, 30)
+        self.bold_btn.setCursor(Qt.PointingHandCursor)
+        self.bold_btn.setToolTip(tr("bold_tip"))
+        self.bold_btn.setAccessibleName(tr("bold_tip"))
+        self.bold_btn.setStyleSheet("font-weight: 700;")
+        font_row.addWidget(self.bold_btn)
+
+        self.italic_btn = QPushButton("I")
+        self.italic_btn.setObjectName("swatchBtn")
+        self.italic_btn.setCheckable(True)
+        self.italic_btn.setFixedSize(32, 30)
+        self.italic_btn.setCursor(Qt.PointingHandCursor)
+        self.italic_btn.setToolTip(tr("italic_tip"))
+        self.italic_btn.setAccessibleName(tr("italic_tip"))
+        self.italic_btn.setStyleSheet("font-style: italic;")
+        font_row.addWidget(self.italic_btn)
+        props.addLayout(font_row)
+
         style = QHBoxLayout()
         style.setSpacing(8)
         self.size = QDoubleSpinBox()
@@ -689,10 +724,16 @@ class Editor(QWidget):
         self.size.setSuffix(" pt")
         self.size.setValue(12)
         self.size.setAccessibleName(tr("font_size_acc"))
+        self.size.valueChanged.connect(self._on_size_edited)
         style.addWidget(self.size, 1)
         self.ink = button(tr("prop_color"), self.pick_color)
         style.addWidget(self.ink)
         props.addLayout(style)
+
+        self.auto_fit_cb = QCheckBox(tr("auto_fit"))
+        self.auto_fit_cb.setChecked(True)
+        self.auto_fit_cb.setToolTip(tr("auto_fit_tip"))
+        props.addWidget(self.auto_fit_cb)
 
         self.apply_button = button(tr("apply_text"), self.apply, "primary", icon_name="check")
         self.delete_button = button(tr("delete_text"), lambda: self.apply(delete=True), "danger", icon_name="trash")
@@ -714,12 +755,16 @@ class Editor(QWidget):
         foot.setContentsMargins(2, 0, 2, 0)
         self.status = label("", "hint", True)
         foot.addWidget(self.status, 1)
+        self.open_folder_button = button(tr("open_folder_btn"), self.open_last_folder, icon_name="folder")
+        self.open_folder_button.hide()
+        foot.addWidget(self.open_folder_button)
         layout.addWidget(self.foot)
 
         self._setup_shortcuts()
 
         self.foot.hide()
         self.close_button.setEnabled(False)
+        self.download_button.setEnabled(False)
         self.save_button.setEnabled(False)
         self.set_tool("select")
         self.clear_selection()
@@ -728,7 +773,9 @@ class Editor(QWidget):
         self.editor_title_lbl.setText(tr("editor_title"))
         self.open_button.setText(tr("open_pdf"))
         self.close_button.setText(tr("close_pdf"))
+        self.download_button.setText(tr("download_btn"))
         self.save_button.setText(tr("save_as"))
+        self.open_folder_button.setText(tr("open_folder_btn"))
         self.empty_title_lbl.setText(tr("editor_drop_title"))
         self.empty_hint_lbl.setText(tr("editor_drop_hint"))
         self.empty_open_btn.setText(tr("open_pdf"))
@@ -759,7 +806,14 @@ class Editor(QWidget):
         self.text_props_lbl.setText(tr("text_props"))
         self.text.setAccessibleName(tr("text_content_acc"))
         self.text.setPlaceholderText(tr("text_placeholder"))
+        self.font_family.setAccessibleName(tr("font_family_acc"))
+        self.bold_btn.setToolTip(tr("bold_tip"))
+        self.bold_btn.setAccessibleName(tr("bold_tip"))
+        self.italic_btn.setToolTip(tr("italic_tip"))
+        self.italic_btn.setAccessibleName(tr("italic_tip"))
         self.size.setAccessibleName(tr("font_size_acc"))
+        self.auto_fit_cb.setText(tr("auto_fit"))
+        self.auto_fit_cb.setToolTip(tr("auto_fit_tip"))
         self.ink.setText(tr("prop_color"))
         self.apply_button.setText(tr("apply_text"))
         self.delete_button.setText(tr("delete_text"))
@@ -970,7 +1024,9 @@ class Editor(QWidget):
         self.stack.setCurrentIndex(1)
         self.foot.show()
         self.floating.show()
+        self.open_folder_button.hide()
         self.close_button.setEnabled(True)
+        self.download_button.setEnabled(True)
         self.save_button.setEnabled(True)
         self.doc_badge.show()
         self.zoom = 1.0
@@ -1012,7 +1068,10 @@ class Editor(QWidget):
         self.draw_bar.hide()
         self.floating.hide()
         self.foot.hide()
+        self.open_folder_button.hide()
+        self.last_saved_dir = None
         self.close_button.setEnabled(False)
+        self.download_button.setEnabled(False)
         self.save_button.setEnabled(False)
         self.stack.setCurrentIndex(0)
         return True
@@ -1129,6 +1188,15 @@ class Editor(QWidget):
             self.scene.removeItem(self.hover_outline)
             self.hover_outline = None
 
+    def _on_size_edited(self, _value):
+        self._size_manual_lock = True
+
+    def _set_size_programmatic(self, value):
+        self.size.blockSignals(True)
+        self.size.setValue(float(value))
+        self.size.blockSignals(False)
+        self._size_manual_lock = False
+
     def clear_selection(self):
         self._clear_hover()
         if self.outline is not None:
@@ -1137,19 +1205,29 @@ class Editor(QWidget):
         self.selected = self.anchor = None
         self.selected_object = None
         self.text.clear()
-        self.size.setValue(12)
+        self.font_family.setCurrentText("Segoe UI")
+        self.bold_btn.setChecked(False)
+        self.italic_btn.setChecked(False)
+        self._set_size_programmatic(12)
         self.set_color("#202127")
         self.enable_form(False)
         self.original = self.form_values()
 
     def enable_form(self, enabled):
-        for widget in (self.text, self.size, self.ink, self.apply_button):
+        for widget in (self.text, self.font_family, self.bold_btn, self.italic_btn, self.size, self.ink, self.auto_fit_cb, self.apply_button):
             widget.setEnabled(enabled)
         self.delete_button.setEnabled(self.selected is not None)
         self.delete_obj_btn.setEnabled(self.selected is not None or self.selected_object is not None)
 
     def form_values(self):
-        return self.text.toPlainText(), self.size.value(), self.color
+        return (
+            self.text.toPlainText(),
+            self.size.value(),
+            self.color,
+            self.font_family.currentText(),
+            self.bold_btn.isChecked(),
+            self.italic_btn.isChecked(),
+        )
 
     def pending(self):
         return self.text.isEnabled() and self.original != self.form_values()
@@ -1307,7 +1385,12 @@ class Editor(QWidget):
             return
         if action or self.tool == "text":
             self.anchor = point
-            rect = fitz.Rect(point.x, point.y - 12, point.x + 120, point.y + 4)
+            bounds = (page.rect * page.derotation_matrix).normalize()
+            recommended = self.model.recommended_font_size(self.index)
+            self._set_size_programmatic(recommended)
+            right_margin = max(16.0, min(40.0, bounds.width * 0.04))
+            rect_x1 = max(point.x + 60.0, bounds.x1 - right_margin)
+            rect = fitz.Rect(point.x, point.y - recommended * 0.9, rect_x1, point.y + recommended * 0.5)
             self.set_tool("select")
             self.status.setText(tr("hint_new_text"))
             box = (rect * page.rotation_matrix).normalize()
@@ -1329,9 +1412,13 @@ class Editor(QWidget):
             item = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
             self.selected = item
             rect = fitz.Rect(item["bbox"])
+            span_info = self.model.span_at(self.index, point, item) or {}
             self.text.setPlainText(item["text"])
-            self.size.setValue(item["size"])
-            self.set_color(f"#{item['color'] & 0xffffff:06x}")
+            self.font_family.setCurrentText(span_info.get("family", "Segoe UI"))
+            self.bold_btn.setChecked(bool(span_info.get("bold", False)))
+            self.italic_btn.setChecked(bool(span_info.get("italic", False)))
+            self._set_size_programmatic(span_info.get("size", item["size"]))
+            self.set_color(span_info.get("color_hex", f"#{item['color'] & 0xffffff:06x}"))
             box = (rect * page.rotation_matrix).normalize()
             pen = QPen(QColor("#6366F1"), 1.5)
             pen.setCosmetic(True)
@@ -1386,6 +1473,7 @@ class Editor(QWidget):
         if self.selected is None and self.anchor is None:
             return True
         try:
+            use_auto_fit = self.auto_fit_cb.isChecked() and not self._size_manual_lock
             self.model.change_text(
                 self.index,
                 self.selected,
@@ -1393,6 +1481,10 @@ class Editor(QWidget):
                 self.size.value(),
                 self.color,
                 self.anchor,
+                font_family=self.font_family.currentText(),
+                bold=self.bold_btn.isChecked(),
+                italic=self.italic_btn.isChecked(),
+                auto_fit=use_auto_fit,
             )
             self.render()
             return True
@@ -1548,6 +1640,36 @@ class Editor(QWidget):
         except Exception as exc:
             self.alert(exc)
 
+    def open_last_folder(self):
+        if self.last_saved_dir and Path(self.last_saved_dir).exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.last_saved_dir)))
+
+    def quick_download(self):
+        if not self.model:
+            return False
+        if self.pending() and not self.apply():
+            return False
+        stem = self.model.path.stem
+        for suffix in ("_duzenlenmis", "_edited"):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        filename = f"{stem}{tr('download_pdf_suffix')}"
+        dest = unique_numbered_path(self.downloads_dir, filename)
+        try:
+            self.model.save(dest)
+            self.last_saved_dir = dest.parent
+            self.update_footer()
+            self.open_folder_button.show()
+            msg = tr("saved_to_downloads", name=dest.name)
+            self.status.setText(msg)
+            self.saved.emit(str(self.model.path))
+            self._toast(msg, "success")
+            return dest
+        except Exception as exc:
+            self.alert(exc)
+            return False
+
     def save(self):
         if not self.model:
             return False
@@ -1559,7 +1681,9 @@ class Editor(QWidget):
             return False
         try:
             self.model.save(path)
+            self.last_saved_dir = Path(path).parent
             self.update_footer()
+            self.open_folder_button.show()
             self.saved.emit(str(self.model.path))
             self._toast(tr("toast_pdf_saved", name=Path(path).name), "success")
             return True

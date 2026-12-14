@@ -35,6 +35,7 @@ class DesktopChecks(unittest.TestCase):
         self.window = Window(
             recent_store=RecentStore(self.root / "recent.json"),
             config_manager=ConfigManager(self.config_path),
+            auto_check_updates=False,
         )
         self.window.show()
         self.app.processEvents()
@@ -913,6 +914,288 @@ class DesktopChecks(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(w.buttons[4].text(), "Ayarlar")
         self.assertIn("#0F1115", self.app.styleSheet())
+
+    def test_auto_detect_font_size_color_and_style(self):
+        source = self.root / "stiller.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                (50, 90),
+                "Kalın Serif Başlık",
+                fontfile="C:/Windows/Fonts/timesbd.ttf",
+                fontname="T1",
+                fontsize=18,
+                color=(0xC0 / 255.0, 0x39 / 255.0, 0x2B / 255.0),
+            )
+            page.insert_text(
+                (50, 150),
+                "İtalik Mono Kod",
+                fontfile="C:/Windows/Fonts/consolai.ttf",
+                fontname="C1",
+                fontsize=11,
+                color=(0x16 / 255.0, 0xA0 / 255.0, 0x85 / 255.0),
+            )
+            page.insert_text(
+                (50, 210),
+                "Düz Calibri Metin",
+                fontfile="C:/Windows/Fonts/calibri.ttf",
+                fontname="B1",
+                fontsize=14,
+                color=(0x25 / 255.0, 0x63 / 255.0, 0xEB / 255.0),
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+
+            def click_line(needle):
+                line = next(l for l in editor.model.lines(0) if needle in l["text"].replace("\xa0", " "))
+                cx = (line["bbox"][0] + line["bbox"][2]) * 0.5
+                cy = (line["bbox"][1] + line["bbox"][3]) * 0.5
+                pos = editor.view.mapFromScene(QPointF(cx, cy))
+                QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+
+            click_line("Kalın Serif")
+            self.assertEqual(editor.font_family.currentText(), "Times New Roman")
+            self.assertTrue(editor.bold_btn.isChecked())
+            self.assertFalse(editor.italic_btn.isChecked())
+            self.assertAlmostEqual(editor.size.value(), 18.0, delta=0.2)
+            self.assertEqual(editor.color.lower(), "#c0392b")
+
+            click_line("İtalik Mono")
+            self.assertEqual(editor.font_family.currentText(), "Consolas")
+            self.assertFalse(editor.bold_btn.isChecked())
+            self.assertTrue(editor.italic_btn.isChecked())
+            self.assertAlmostEqual(editor.size.value(), 11.0, delta=0.2)
+            self.assertEqual(editor.color.lower(), "#16a085")
+
+            click_line("Düz Calibri")
+            self.assertEqual(editor.font_family.currentText(), "Calibri")
+            self.assertFalse(editor.bold_btn.isChecked())
+            self.assertFalse(editor.italic_btn.isChecked())
+            self.assertAlmostEqual(editor.size.value(), 14.0, delta=0.2)
+            self.assertEqual(editor.color.lower(), "#2563eb")
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+    def test_auto_fit_narrow_box_turkish_and_manual_lock(self):
+        source = self.root / "autofit.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=842)
+            page.insert_text(
+                (50, 120),
+                "Kısa Alan",
+                fontfile="C:/Windows/Fonts/segoeui.ttf",
+                fontname="F1",
+                fontsize=16,
+            )
+            page.insert_text(
+                (165, 120),
+                "SAĞ SÜTUN",
+                fontfile="C:/Windows/Fonts/segoeui.ttf",
+                fontname="F1",
+                fontsize=16,
+            )
+            page.insert_text(
+                (50, 220),
+                "Manuel Satır",
+                fontfile="C:/Windows/Fonts/segoeui.ttf",
+                fontname="F1",
+                fontsize=12,
+            )
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+            self.assertTrue(editor.auto_fit_cb.isChecked())
+
+            line = next(l for l in editor.model.lines(0) if "Kısa Alan" in l["text"])
+            cx = (line["bbox"][0] + line["bbox"][2]) * 0.5
+            cy = (line["bbox"][1] + line["bbox"][3]) * 0.5
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=editor.view.mapFromScene(QPointF(cx, cy)))
+            self.assertFalse(editor._size_manual_lock)
+
+            editor.text.setPlainText("Uzun Türkçe içerik Şğüİöç ğüşiöç")
+            self.assertTrue(editor.apply())
+
+            updated = next(l for l in editor.model.lines(0) if "Uzun Türkçe" in l["text"])
+            right_col = next(l for l in editor.model.lines(0) if "SAĞ SÜTUN" in l["text"])
+            self.assertGreaterEqual(updated["size"], 6.0)
+            self.assertLess(updated["size"], 16.0)
+            self.assertLess(updated["bbox"][2], right_col["bbox"][0])
+
+            # Kullanıcı puntoyu manuel değiştirirse Auto-Fit kilitlenir ve seçilen punto korunur
+            m_line = next(l for l in editor.model.lines(0) if "Manuel Satır" in l["text"])
+            mcx = (m_line["bbox"][0] + m_line["bbox"][2]) * 0.5
+            mcy = (m_line["bbox"][1] + m_line["bbox"][3]) * 0.5
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=editor.view.mapFromScene(QPointF(mcx, mcy)))
+            editor.size.setValue(20.0)
+            self.assertTrue(editor._size_manual_lock)
+            editor.text.setPlainText("Sabit 20pt Şğüİöç")
+            self.assertTrue(editor.apply())
+            manual_updated = next(l for l in editor.model.lines(0) if "Sabit 20pt" in l["text"])
+            self.assertAlmostEqual(manual_updated["size"], 20.0, delta=0.2)
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+    def test_empty_space_proportional_font_size_and_margin_wrap(self):
+        editor = self.window.editor
+        self.window.navigate(2)
+
+        for label_name, width, height, min_expected, max_expected in (
+            ("A4", 595, 842, 11.0, 13.0),
+            ("Wide", 1400, 900, 17.5, 22.0),
+        ):
+            with self.subTest(page=label_name):
+                source = self.root / f"bos_{label_name}.pdf"
+                with fitz.open() as doc:
+                    doc.new_page(width=width, height=height)
+                    doc.save(source)
+                try:
+                    editor.load(str(source))
+                    self.app.processEvents()
+                    editor.activate_tool("text")
+                    click_pt = QPointF(width * 0.55, 160)
+                    QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=editor.view.mapFromScene(click_pt))
+
+                    self.assertGreaterEqual(editor.size.value(), min_expected)
+                    self.assertLessEqual(editor.size.value(), max_expected)
+
+                    editor.text.setPlainText(
+                        "Bu çok uzun Türkçe cümle Şğüİöç sağ kenar boşluğunu aşmadan sayfanın içine sığdırılmalıdır."
+                    )
+                    self.assertTrue(editor.apply())
+
+                    placed = editor.model.lines(0)
+                    self.assertTrue(placed)
+                    for item in placed:
+                        self.assertLessEqual(item["bbox"][2], width - 10.0)
+                finally:
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                        editor.close_document()
+
+    def test_download_and_save_as_pdf_and_converter(self):
+        downloads = self.root / "Downloads"
+        editor = self.window.editor
+        editor.downloads_dir = downloads
+
+        source = self.root / "rapor.pdf"
+        with fitz.open() as doc:
+            doc.new_page(width=400, height=500).insert_text((50, 80), "İndirme Testi")
+            doc.save(source)
+
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+            self.assertTrue(editor.download_button.isEnabled())
+            self.assertTrue(editor.save_button.isEnabled())
+
+            # 1. İndir iki kez çalıştırılınca çakışmasız (1) eklemeli
+            first = editor.quick_download()
+            second = editor.quick_download()
+            self.assertTrue(first and Path(first).is_file())
+            self.assertTrue(second and Path(second).is_file())
+            self.assertEqual(Path(first).name, "rapor_duzenlenmis.pdf")
+            self.assertEqual(Path(second).name, "rapor_duzenlenmis (1).pdf")
+            self.assertEqual(Path(first).parent, downloads)
+            self.assertTrue(editor.open_folder_button.isVisible())
+
+            # 2. Farklı Kaydet seçilen yola yazmalı
+            custom_dest = self.root / "ozel" / "farkli_kayit.pdf"
+            custom_dest.parent.mkdir(parents=True, exist_ok=True)
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(custom_dest), "")):
+                self.assertTrue(editor.save())
+            self.assertTrue(custom_dest.is_file())
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
+        # 3. Dönüştürücü İndir & Farklı Kaydet
+        conv = self.window.convert
+        conv.downloads_dir = downloads
+        self.window.navigate(1)
+        conv.add_files([str(self.png)])
+        work_out = self.root / "conv_work"
+        work_out.mkdir()
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(work_out)):
+            conv.begin()
+        self.wait_for(conv)
+        self.assertTrue(conv.download_button.isVisible())
+        self.assertTrue(conv.save_as_button.isVisible())
+
+        dl1 = conv.download_outputs()
+        dl2 = conv.download_outputs()
+        self.assertEqual(len(dl1), 1)
+        self.assertEqual(len(dl2), 1)
+        self.assertEqual(Path(dl1[0]).parent, downloads)
+        self.assertTrue(Path(dl2[0]).stem.endswith("(1)"))
+
+        save_as_file = self.root / "hedef" / "tekil.jpg"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(save_as_file), "")):
+            res_single = conv.save_outputs_as()
+        self.assertEqual(res_single, [str(save_as_file)])
+        self.assertTrue(save_as_file.is_file())
+
+    def test_updater_version_compare_offline_safety_and_i18n_theme(self):
+        from studio.updater import UpdateCheckerThread, fetch_latest_release, is_newer_version
+        from studio.version import APP_VERSION
+
+        self.assertEqual(APP_VERSION, "1.0.0")
+        self.assertTrue(is_newer_version("1.1.0", "1.0.0"))
+        self.assertTrue(is_newer_version("v1.10.0", "1.2.0"))
+        self.assertFalse(is_newer_version("v1.0.0", "1.0.0"))
+        self.assertFalse(is_newer_version("0.9.9", "1.0.0"))
+
+        # Çevrimdışı / hatalı URL sessizce None dönmeli, hata fırlatmamalı
+        bad_url = "http://127.0.0.1:1/nonexistent"
+        self.assertIsNone(fetch_latest_release(api_url=bad_url, timeout=0.5))
+
+        w = self.window
+        w.check_for_updates(silent=True, api_url=bad_url)
+        deadline = time.monotonic() + 5
+        while w._update_checker is not None and time.monotonic() < deadline:
+            QTest.qWait(20)
+        self.assertIsNone(w._update_checker)
+        self.assertFalse(w.update_banner.isVisible())
+
+        # Yeni sürüm bildirimi geldiğinde üst şerit ve Ayarlar butonu açılmalı; TR/EN & Dark/Light güncellenmeli
+        w._on_update_available({
+            "tag_name": "v1.2.0",
+            "version": "1.2.0",
+            "html_url": "https://github.com/Emingunler/sayfa/releases/tag/v1.2.0",
+            "download_url": "https://github.com/Emingunler/sayfa/releases/download/v1.2.0/Sayfa.exe",
+        })
+        self.assertTrue(w.update_banner.isVisible())
+        self.assertIn("1.2.0", w.update_banner_lbl.text())
+        self.assertTrue(w.settings.update_now_btn.isEnabled())
+        self.assertIn("1.2.0", w.settings.update_now_btn.text())
+
+        w.apply_language("en", persist=False)
+        w.apply_theme("light", persist=False)
+        self.app.processEvents()
+        self.assertEqual(w.editor.download_button.text(), "Download")
+        self.assertEqual(w.editor.save_button.text(), "Save As")
+        self.assertEqual(w.convert.download_button.text(), "Download")
+        self.assertEqual(w.convert.save_as_button.text(), "Save As")
+        self.assertEqual(w.settings.check_updates_btn.text(), "Check for Updates")
+        self.assertIn("Update Now", w.settings.update_now_btn.text())
+        self.assertIn("1.2.0", w.update_banner_lbl.text())
+
+        w.apply_language("tr", persist=False)
+        w.apply_theme("dark", persist=False)
+        self.app.processEvents()
+        self.assertEqual(w.editor.download_button.text(), "İndir")
+        self.assertEqual(w.editor.save_button.text(), "Farklı Kaydet")
+        self.assertEqual(w.settings.check_updates_btn.text(), "Güncellemeleri Denetle")
 
 
 if __name__ == "__main__":

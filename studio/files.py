@@ -1,5 +1,6 @@
 """Evrensel Dosya Dönüştürücü ve PDF Birleştir & Sırala ekranları."""
 from pathlib import Path
+import shutil
 
 from PySide6.QtCore import Qt, QSize, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
@@ -9,7 +10,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDia
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from converters.registry import detect_category, targets_for
-from .design import button, label, page_layout, refresh_widget_icons, svg_icon
+from .design import (button, default_downloads_dir, label, page_layout,
+                     refresh_widget_icons, svg_icon, unique_numbered_path)
 from .i18n import tr
 from .theme import get_palette_tokens
 from .work import JobThread
@@ -62,6 +64,8 @@ class FilesPage(QWidget):
         self.notify = notify
         self.thread = None
         self.last_folder = None
+        self.downloads_dir = default_downloads_dir()
+        self.last_outputs = []
         self.setAcceptDrops(True)
 
         title = tr("nav_merge") if merge else tr("nav_convert")
@@ -150,9 +154,16 @@ class FilesPage(QWidget):
         layout.addWidget(self.progress)
 
         bottom = QHBoxLayout()
+        bottom.setSpacing(8)
         self.status = label("", "hint", True)
         bottom.addWidget(self.status, 1)
-        self.reveal = button(tr("open_output_folder"), self.open_folder, icon_name="folder")
+        self.download_button = button(tr("download_btn"), self.download_outputs, "primary", icon_name="download")
+        self.download_button.hide()
+        bottom.addWidget(self.download_button)
+        self.save_as_button = button(tr("save_as"), self.save_outputs_as, icon_name="save")
+        self.save_as_button.hide()
+        bottom.addWidget(self.save_as_button)
+        self.reveal = button(tr("open_folder_btn"), self.open_folder, icon_name="folder")
         self.reveal.hide()
         bottom.addWidget(self.reveal)
         layout.addLayout(bottom)
@@ -174,7 +185,9 @@ class FilesPage(QWidget):
         if self.down_btn is not None:
             self.down_btn.setText(tr("move_down"))
         self.start.setText(tr("create_pdf") if self.merge else tr("convert_btn"))
-        self.reveal.setText(tr("open_output_folder"))
+        self.download_button.setText(tr("download_btn"))
+        self.save_as_button.setText(tr("save_as"))
+        self.reveal.setText(tr("open_folder_btn"))
 
         for index in range(self.list.count()):
             item = self.list.item(index)
@@ -337,6 +350,10 @@ class FilesPage(QWidget):
         if self.thread:
             return
         self.list.clear()
+        self.last_outputs = []
+        self.download_button.hide()
+        self.save_as_button.hide()
+        self.reveal.hide()
         self.sync_count()
 
     def move(self, step):
@@ -366,6 +383,9 @@ class FilesPage(QWidget):
                 for it in items
             ]
         self.last_folder = Path(value).parent if self.merge else Path(value)
+        self.last_outputs = []
+        self.download_button.hide()
+        self.save_as_button.hide()
         self.reveal.hide()
         self.list.setEnabled(False)
         self.tools.setEnabled(False)
@@ -383,16 +403,73 @@ class FilesPage(QWidget):
         self.status.setText(tr("status_processing", name=name))
 
     def show_result(self, outputs, errors):
+        self.last_outputs = [str(Path(p)) for p in outputs if Path(p).is_file()]
         msg = tr("status_saved", count=len(outputs))
         if errors:
             msg += tr("status_failed_suffix", errors=len(errors))
         self.status.setText(msg)
-        self.reveal.setVisible(bool(outputs))
+        has_outputs = bool(self.last_outputs)
+        self.download_button.setVisible(has_outputs)
+        self.save_as_button.setVisible(has_outputs)
+        self.reveal.setVisible(has_outputs)
         if outputs:
             self.completed.emit(outputs, "merge" if self.merge else "convert")
             self._toast(tr("toast_saved_multi", count=len(outputs)), "success")
         if errors:
             self._toast(errors[0][:240], "error")
+
+    def download_outputs(self):
+        valid = [Path(p) for p in self.last_outputs if Path(p).is_file()]
+        if not valid:
+            return []
+        saved = []
+        for src in valid:
+            dest = unique_numbered_path(self.downloads_dir, src.name)
+            shutil.copy2(src, dest)
+            saved.append(str(dest))
+        self.last_folder = self.downloads_dir
+        self.reveal.show()
+        if len(saved) == 1:
+            msg = tr("saved_to_downloads", name=Path(saved[0]).name)
+        else:
+            msg = tr("saved_multi_to_downloads", count=len(saved))
+        self.status.setText(msg)
+        self._toast(msg, "success")
+        return saved
+
+    def save_outputs_as(self):
+        valid = [Path(p) for p in self.last_outputs if Path(p).is_file()]
+        if not valid:
+            return []
+        saved = []
+        if len(valid) == 1:
+            src = valid[0]
+            ext = src.suffix.lstrip(".").upper()
+            filt = f"{ext} (*{src.suffix});;{tr('all_files_filter')}" if src.suffix else tr("all_files_filter")
+            target, _ = QFileDialog.getSaveFileName(self, tr("dialog_save_file"), src.name, filt)
+            if not target:
+                return []
+            dest = Path(target)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            saved.append(str(dest))
+            self.last_folder = dest.parent
+            msg = tr("saved_to_path", name=dest.name)
+        else:
+            folder = QFileDialog.getExistingDirectory(self, tr("dialog_output_dir"), str(self.last_folder or ""))
+            if not folder:
+                return []
+            dest_dir = Path(folder)
+            for src in valid:
+                dest = unique_numbered_path(dest_dir, src.name)
+                shutil.copy2(src, dest)
+                saved.append(str(dest))
+            self.last_folder = dest_dir
+            msg = tr("toast_saved_multi", count=len(saved))
+        self.reveal.show()
+        self.status.setText(msg)
+        self._toast(msg, "success")
+        return saved
 
     def finished(self):
         self.thread.deleteLater()

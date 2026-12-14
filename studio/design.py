@@ -80,9 +80,31 @@ _SVG_PATHS = {
     "moon": '<path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a7 7 0 0 0 11 11Z"/>',
     "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
     "globe": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/>',
+    "download": '<path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 17.5V19a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 19v-1.5"/>',
+    "refresh": '<path d="M21 12a9 9 0 0 0-15.5-6.3L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 15.5 6.3L21 16"/><path d="M16 16h5v5"/>',
 }
 
 STYLE = build_stylesheet("dark")
+
+
+def default_downloads_dir() -> Path:
+    return Path.home() / "Downloads"
+
+
+def unique_numbered_path(directory: Path, filename: str) -> Path:
+    target_dir = Path(directory)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    candidate = target_dir / filename
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    counter = 1
+    while True:
+        numbered = target_dir / f"{stem} ({counter}){suffix}"
+        if not numbered.exists():
+            return numbered
+        counter += 1
 
 
 def asset_path(name):

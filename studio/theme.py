@@ -114,6 +114,11 @@ QFrame#titleBar {{
     border: none;
     border-bottom: 1px solid {c['border']};
 }}
+QFrame#updateBanner {{
+    background: {c['accent_soft']};
+    border: none;
+    border-bottom: 1px solid {c['accent_soft_border']};
+}}
 QFrame#rail {{
     background: {c['chrome']};
     border: none;

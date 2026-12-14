@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QLocale, QParallelAnimationGroup,
-                            QPropertyAnimation, QSize, Qt, QUrl, Signal)
+                            QPropertyAnimation, QSize, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QDesktopServices, QFont, QIcon, QKeySequence,
                            QShortcut)
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGridLayout,
@@ -20,6 +20,9 @@ from .files import FilesPage, dropped_paths
 from .i18n import set_language, tr
 from .settings import SettingsPage
 from .theme import apply_theme as apply_app_theme, get_palette_tokens
+from .updater import (UpdateCheckerThread, UpdateDownloadThread,
+                      apply_windows_self_update)
+from .version import RELEASES_API_URL, RELEASES_PAGE_URL
 
 ICON = asset_path("app.ico")
 
@@ -229,7 +232,7 @@ class Home(QWidget):
 
 
 class Window(QMainWindow):
-    def __init__(self, recent_store=None, config_manager=None):
+    def __init__(self, recent_store=None, config_manager=None, auto_check_updates=True):
         super().__init__()
         self.config = config_manager or ConfigManager()
         set_language(self.config.language)
@@ -242,6 +245,9 @@ class Window(QMainWindow):
 
         self.recents = recent_store or RecentStore()
         self._rail_anim = None
+        self._update_checker = None
+        self._update_downloader = None
+        self._pending_update = None
 
         frame = QWidget()
         frame.setObjectName("windowFrame")
@@ -256,6 +262,26 @@ class Window(QMainWindow):
         self.title_bar.open_palette.connect(self.open_palette)
         self.title_bar.open_about.connect(self.open_about)
         shell.addWidget(self.title_bar)
+
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("updateBanner")
+        banner_row = QHBoxLayout(self.update_banner)
+        banner_row.setContentsMargins(16, 6, 12, 6)
+        banner_row.setSpacing(10)
+        self.update_banner_icon = label("")
+        self.update_banner_icon.setPixmap(svg_icon("download", "#3B82F6", 15).pixmap(15, 15))
+        banner_row.addWidget(self.update_banner_icon)
+        self.update_banner_lbl = label("", "")
+        banner_row.addWidget(self.update_banner_lbl, 1)
+        self.banner_update_btn = button(tr("update_now_short"), self.start_update, "primary", icon_name="download")
+        self.banner_update_btn.setFixedHeight(28)
+        banner_row.addWidget(self.banner_update_btn)
+        self.banner_close_btn = button("", self.update_banner.hide, icon_name="close")
+        self.banner_close_btn.setObjectName("winBtn")
+        self.banner_close_btn.setFixedSize(26, 26)
+        banner_row.addWidget(self.banner_close_btn)
+        self.update_banner.hide()
+        shell.addWidget(self.update_banner)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -322,6 +348,8 @@ class Window(QMainWindow):
         self.editor.saved.connect(self.record_editor_save)
         self.settings.theme_selected.connect(self.apply_theme)
         self.settings.language_selected.connect(self.apply_language)
+        self.settings.check_updates_requested.connect(lambda: self.check_for_updates(silent=False))
+        self.settings.update_now_requested.connect(self.start_update)
 
         for page in (self.home, self.convert, self.editor, self.merge, self.settings):
             self.stack.addWidget(page)
@@ -343,6 +371,87 @@ class Window(QMainWindow):
         self.apply_theme(self.config.theme, persist=False)
         self.apply_language(self.config.language, persist=False)
 
+        if auto_check_updates:
+            QTimer.singleShot(2000, lambda: self.check_for_updates(silent=True))
+
+    def check_for_updates(self, silent: bool = True, api_url: str = RELEASES_API_URL):
+        if self._update_checker is not None or self._update_downloader is not None:
+            return
+        if not silent:
+            self.settings.set_update_state("checking_updates", checking=True)
+        thread = UpdateCheckerThread(api_url=api_url, parent=self)
+        thread.update_available.connect(self._on_update_available)
+        thread.up_to_date.connect(lambda _v: self._on_up_to_date(silent))
+        thread.check_failed.connect(lambda: self._on_update_check_failed(silent))
+        thread.finished.connect(lambda: self._clear_checker(thread))
+        self._update_checker = thread
+        thread.start()
+
+    def _clear_checker(self, thread):
+        if self._update_checker is thread:
+            self._update_checker = None
+        thread.deleteLater()
+
+    def _on_update_available(self, info: dict):
+        self._pending_update = dict(info)
+        version = info.get("version", "")
+        self.settings.set_update_state("update_available_text", available_version=version, version=version)
+        self.update_banner_lbl.setText(tr("update_banner_text", version=version))
+        self.banner_update_btn.setText(tr("update_now_short"))
+        self.update_banner.show()
+
+    def _on_up_to_date(self, silent: bool):
+        if not silent:
+            self.settings.set_update_state("up_to_date")
+            self.notify(tr("up_to_date"), "info")
+
+    def _on_update_check_failed(self, silent: bool):
+        if not silent:
+            self.settings.set_update_state("update_offline")
+            self.notify(tr("update_offline"), "warning")
+
+    def start_update(self):
+        info = self._pending_update or {}
+        if not getattr(sys, "frozen", False):
+            url = info.get("html_url") or RELEASES_PAGE_URL
+            QDesktopServices.openUrl(QUrl(url))
+            self.notify(tr("update_dev_opened"), "info")
+            return
+        download_url = info.get("download_url")
+        if not download_url:
+            QDesktopServices.openUrl(QUrl(info.get("html_url") or RELEASES_PAGE_URL))
+            self.notify(tr("update_dev_opened"), "info")
+            return
+        if self._update_downloader is not None:
+            return
+        version = info.get("version", "")
+        self.banner_update_btn.setEnabled(False)
+        self.settings.set_update_state("update_downloading", available_version=version, progress=0, pct=0)
+        dl = UpdateDownloadThread(download_url, parent=self)
+        dl.progress.connect(lambda pct: self.settings.set_update_state("update_downloading", available_version=version, progress=pct, pct=pct))
+        dl.completed.connect(self._finish_self_update)
+        dl.failed.connect(self._on_update_download_failed)
+        dl.finished.connect(lambda: self._clear_downloader(dl))
+        self._update_downloader = dl
+        dl.start()
+
+    def _clear_downloader(self, thread):
+        if self._update_downloader is thread:
+            self._update_downloader = None
+        thread.deleteLater()
+
+    def _finish_self_update(self, exe_path: str):
+        apply_windows_self_update(exe_path)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _on_update_download_failed(self, error_msg: str):
+        version = (self._pending_update or {}).get("version")
+        self.banner_update_btn.setEnabled(True)
+        self.settings.set_update_state("update_download_err", available_version=version, err=error_msg)
+        self.notify(tr("update_download_err", err=error_msg), "error")
+
     def apply_theme(self, theme_name: str, persist: bool = True) -> None:
         if persist:
             theme_name = self.config.set_theme(theme_name)
@@ -355,6 +464,9 @@ class Window(QMainWindow):
         self.merge.apply_theme(theme_name)
         self.settings.sync_state(theme_name, self.config.language)
         refresh_widget_icons(self.rail, theme_name)
+        refresh_widget_icons(self.update_banner, theme_name)
+        tokens = get_palette_tokens(theme_name)
+        self.update_banner_icon.setPixmap(svg_icon("download", tokens["accent"], 15).pixmap(15, 15))
         if app is not None:
             for widget in app.topLevelWidgets():
                 widget.style().unpolish(widget)
@@ -387,6 +499,9 @@ class Window(QMainWindow):
         self.editor.retranslate_ui()
         self.merge.retranslate_ui()
         self.settings.retranslate_ui()
+        self.banner_update_btn.setText(tr("update_now_short"))
+        if self._pending_update:
+            self.update_banner_lbl.setText(tr("update_banner_text", version=self._pending_update.get("version", "")))
 
     def notify(self, message, level="info"):
         self.toast.show(message, level)
@@ -588,6 +703,9 @@ class Window(QMainWindow):
         elif not self.editor.can_leave():
             event.ignore()
         else:
+            for th in (self._update_checker, self._update_downloader):
+                if th is not None and th.isRunning():
+                    th.wait(1500)
             if self.editor.model:
                 self.editor.model.close()
                 self.editor.model = None
