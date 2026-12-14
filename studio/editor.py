@@ -1157,7 +1157,7 @@ class Editor(QWidget):
         self.scene.clear()
         self.clear_selection()
         self.placement = ("text", None) if self.tool == "text" else None
-        self.spans = self.model.text_spans(self.index)
+        self.spans = self.model.style_runs(self.index)
         self.page_images = self.model.images(self.index)
         self.page_drawings = self.model.drawings(self.index)
 

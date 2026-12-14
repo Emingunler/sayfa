@@ -82,6 +82,15 @@ def _strip_subset_prefix(font_name: str = "") -> str:
     return raw
 
 
+def _span_style_key(span: dict) -> tuple:
+    return (
+        _strip_subset_prefix(span.get("font", "")).lower(),
+        int(span.get("flags", 0)),
+        round(float(span.get("size", 0.0)), 1),
+        int(span.get("color", 0)),
+    )
+
+
 def _get_system_fonts_index(fonts_dir: Path):
     key = str(fonts_dir)
     cached = _SYSTEM_FONTS_CACHE.get(key)
@@ -335,59 +344,8 @@ class PdfModel:
             self.versions.pop(0).unlink(missing_ok=True)
             self.position -= 1
 
-    def lines(self, index):
-        """Return unrotated line descriptors extracted via page.get_text('dict')."""
-        page = self.doc[index]
-        flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
-        blocks = page.get_text("dict", flags=flags).get("blocks", [])
-        result = []
-        for block_no, block in enumerate(blocks):
-            if block.get("type") != 0:
-                continue
-            for line_no, line in enumerate(block.get("lines", [])):
-                spans = [s for s in line.get("spans", []) if s.get("text", "")]
-                text = "".join(s["text"] for s in spans)
-                if not text.strip():
-                    continue
-                non_space = [s for s in spans if s["text"].strip()] or spans
-                dominant = max(non_space, key=lambda s: len(s["text"].strip()))
-                result.append({
-                    "kind": "line",
-                    "text": text,
-                    "bbox": tuple(line["bbox"]),
-                    "size": float(dominant["size"]),
-                    "color": int(dominant["color"]),
-                    "flags": int(dominant.get("flags", 0)),
-                    "origin": tuple(dominant.get("origin", (line["bbox"][0], line["bbox"][3]))),
-                    "font": dominant.get("font", ""),
-                    "direction": tuple(line.get("dir", (1.0, 0.0))),
-                    "block_no": block_no,
-                    "line_no": line_no,
-                    "spans": [
-                        {
-                            "kind": "span",
-                            "text": s["text"],
-                            "bbox": tuple(s["bbox"]),
-                            "size": float(s["size"]),
-                            "color": int(s["color"]),
-                            "flags": int(s.get("flags", 0)),
-                            "origin": tuple(s.get("origin", (s["bbox"][0], s["bbox"][3]))),
-                            "font": s.get("font", ""),
-                            "direction": tuple(line.get("dir", (1.0, 0.0))),
-                            "block_no": block_no,
-                            "line_no": line_no,
-                            "span_no": span_no,
-                        }
-                        for span_no, s in enumerate(spans)
-                    ],
-                })
-        return result
-
-    def spans(self, index):
-        return self.lines(index)
-
-    def text_spans(self, index):
-        """Return unrotated individual style spans extracted via page.get_text('dict')."""
+    def style_runs(self, index):
+        """Satırdaki span'ları yalnızca font, stil bayrağı, punto ve renk birebir aynıysa birleştirerek Style Run kutuları çıkarır."""
         page = self.doc[index]
         flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
         blocks = page.get_text("dict", flags=flags).get("blocks", [])
@@ -397,26 +355,98 @@ class PdfModel:
                 continue
             for line_no, line in enumerate(block.get("lines", [])):
                 direction = tuple(line.get("dir", (1.0, 0.0)))
-                for span_no, s in enumerate(line.get("spans", [])):
-                    if not s.get("text", "").strip():
-                        continue
-                    result.append({
+                horizontal = abs(direction[0] - 1.0) < 0.05 and abs(direction[1]) < 0.05
+                raw_spans = [s for s in line.get("spans", []) if s.get("text", "")]
+                if not raw_spans:
+                    continue
+
+                runs = []
+                cur_run = None
+                for raw in raw_spans:
+                    style_key = _span_style_key(raw)
+                    s_rect = fitz.Rect(raw["bbox"]).normalize()
+                    span_entry = {
                         "kind": "span",
-                        "text": s["text"],
-                        "bbox": tuple(s["bbox"]),
-                        "origin": tuple(s.get("origin", (s["bbox"][0], s["bbox"][3]))),
-                        "size": float(s["size"]),
-                        "color": int(s["color"]),
-                        "flags": int(s.get("flags", 0)),
-                        "font": s.get("font", ""),
+                        "text": raw["text"],
+                        "bbox": (s_rect.x0, s_rect.y0, s_rect.x1, s_rect.y1),
+                        "origin": tuple(raw.get("origin", (s_rect.x0, s_rect.y1))),
+                        "size": float(raw["size"]),
+                        "color": int(raw["color"]),
+                        "flags": int(raw.get("flags", 0)),
+                        "font": raw.get("font", ""),
                         "direction": direction,
                         "block_no": block_no,
                         "line_no": line_no,
-                        "span_no": span_no,
+                    }
+
+                    can_merge = False
+                    if cur_run is not None and cur_run["style_key"] == style_key:
+                        r_rect = cur_run["bbox_rect"]
+                        r_size = cur_run["size"]
+                        if horizontal:
+                            gap = s_rect.x0 - r_rect.x1
+                            if -r_size * 0.5 <= gap <= max(r_size * 1.2, 12.0):
+                                can_merge = True
+                        else:
+                            if s_rect.intersects(r_rect + (-r_size, -r_size, r_size, r_size)):
+                                can_merge = True
+
+                    if can_merge:
+                        cur_run["text"] += span_entry["text"]
+                        cur_run["bbox_rect"] |= s_rect
+                        cur_run["spans"].append(span_entry)
+                    else:
+                        if cur_run is not None:
+                            runs.append(cur_run)
+                        cur_run = {
+                            "style_key": style_key,
+                            "text": span_entry["text"],
+                            "bbox_rect": s_rect,
+                            "origin": span_entry["origin"],
+                            "size": span_entry["size"],
+                            "color": span_entry["color"],
+                            "flags": span_entry["flags"],
+                            "font": span_entry["font"],
+                            "spans": [span_entry],
+                        }
+                if cur_run is not None:
+                    runs.append(cur_run)
+
+                run_idx = 0
+                for run in runs:
+                    if not run["text"].strip():
+                        continue
+                    rb = run["bbox_rect"].normalize()
+                    result.append({
+                        "kind": "span",
+                        "text": run["text"],
+                        "bbox": (rb.x0, rb.y0, rb.x1, rb.y1),
+                        "origin": run["origin"],
+                        "size": run["size"],
+                        "color": run["color"],
+                        "flags": run["flags"],
+                        "font": run["font"],
+                        "direction": direction,
+                        "block_no": block_no,
+                        "line_no": line_no,
+                        "span_no": run_idx,
                         "line_bbox": tuple(line["bbox"]),
                         "block_bbox": tuple(block["bbox"]),
+                        "spans": run["spans"],
                     })
+                    run_idx += 1
         return result
+
+    def lines(self, index):
+        """Return unrotated Style Run descriptors extracted via page.get_text('dict')."""
+        return self.style_runs(index)
+
+    def spans(self, index):
+        return self.style_runs(index)
+
+    def text_spans(self, index):
+        """Return unrotated Style Run descriptors extracted via page.get_text('dict')."""
+        return self.style_runs(index)
 
     def text_blocks(self, index):
         """Return unrotated multi-line/multi-span text blocks extracted via page.get_text('dict')."""

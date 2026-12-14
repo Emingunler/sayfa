@@ -1474,6 +1474,102 @@ class DesktopChecks(unittest.TestCase):
             with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
                 editor.close_document()
 
+    def test_bold_regular_same_line_style_run_split_and_preserve(self):
+        source = self.root / "bold_regular_satir.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=842)
+            # Satır 1: Bold + aynı stilde bitişik 2 Regular span (Style Run birleşmeli, Bold->Regular kesilmeli)
+            x = 50.0
+            y1 = 120.0
+            bold_text = "İzole Python 3.12 Ar-Ge Ortamı: "
+            page.insert_text((x, y1), bold_text, fontfile="C:/Windows/Fonts/calibrib.ttf", fontname="CB", fontsize=11)
+            x += fitz.Font(fontfile="C:/Windows/Fonts/calibrib.ttf").text_length(bold_text, fontsize=11)
+            reg_part1 = "Windows 11 ve "
+            page.insert_text((x, y1), reg_part1, fontfile="C:/Windows/Fonts/calibri.ttf", fontname="CR", fontsize=11)
+            x += fitz.Font(fontfile="C:/Windows/Fonts/calibri.ttf").text_length(reg_part1, fontsize=11)
+            reg_part2 = "NVIDIA RTX 3050 donanımı"
+            page.insert_text((x, y1), reg_part2, fontfile="C:/Windows/Fonts/calibri.ttf", fontname="CR", fontsize=11)
+
+            # Satır 2: Regular -> Monospace -> Regular (3 ayrı Style Run)
+            x2 = 50.0
+            y2 = 160.0
+            p2a = "Proje: "
+            page.insert_text((x2, y2), p2a, fontfile="C:/Windows/Fonts/calibri.ttf", fontname="CR", fontsize=11)
+            x2 += fitz.Font(fontfile="C:/Windows/Fonts/calibri.ttf").text_length(p2a, fontsize=11)
+            p2b = "Bedlab_proje"
+            page.insert_text((x2, y2), p2b, fontfile="C:/Windows/Fonts/consola.ttf", fontname="CM", fontsize=11)
+            x2 += fitz.Font(fontfile="C:/Windows/Fonts/consola.ttf").text_length(p2b, fontsize=11)
+            p2c = " klasörü"
+            page.insert_text((x2, y2), p2c, fontfile="C:/Windows/Fonts/calibri.ttf", fontname="CR", fontsize=11)
+            doc.save(source)
+
+        editor = self.window.editor
+        self.window.navigate(2)
+        try:
+            editor.load(str(source))
+            self.app.processEvents()
+
+            runs = editor.model.style_runs(0)
+            line1_runs = [r for r in runs if abs(r["origin"][1] - 120.0) < 2.0]
+            line2_runs = [r for r in runs if abs(r["origin"][1] - 160.0) < 2.0]
+
+            # Aynı satırdaki Bold ve Regular metin tek kutu değil, ayrı Style Run kutuları olmalı
+            self.assertGreaterEqual(len(line1_runs), 2)
+            self.assertGreaterEqual(len(line2_runs), 3)
+            self.assertEqual(len(editor.model.lines(0)), len(runs))
+
+            bold_box = next(r for r in line1_runs if "İzole" in r["text"].replace("\xa0", " "))
+            reg_box = next(r for r in line1_runs if "NVIDIA" in r["text"].replace("\xa0", " "))
+            self.assertTrue(bool(bold_box["flags"] & 16) or "bold" in bold_box["font"].lower())
+            self.assertIn("Windows 11 ve NVIDIA RTX 3050 donanımı", reg_box["text"].replace("\xa0", " "))
+            self.assertLess(bold_box["bbox"][2], reg_box["bbox"][0] + 1.0)
+
+            # Sadece Regular parçaya tıkla; seçim kutusu yalnızca Regular parçayı sarmalı
+            cx = (reg_box["bbox"][0] + reg_box["bbox"][2]) * 0.5
+            cy = (reg_box["bbox"][1] + reg_box["bbox"][3]) * 0.5
+            pos = editor.view.mapFromScene(QPointF(cx, cy))
+            QTest.mouseClick(editor.view.viewport(), Qt.LeftButton, pos=pos)
+            self.app.processEvents()
+
+            self.assertIn("Windows 11 ve NVIDIA RTX 3050 donanımı", editor.text.toPlainText())
+            self.assertNotIn("İzole Python", editor.text.toPlainText())
+            self.assertFalse(editor.bold_btn.isChecked())
+            self.assertIsNotNone(editor.outline)
+            self.assertGreater(editor.outline.rect().left(), bold_box["bbox"][2] - 2.0)
+
+            # Regular metinden son 4 harfi sil ("donanımı" -> "dona") ve kaydet
+            editor.text.setPlainText("Windows 11 ve NVIDIA RTX 3050 dona")
+            self.assertTrue(editor.apply())
+
+            dest = self.root / "bold_regular_kayit.pdf"
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(dest), "")):
+                self.assertTrue(editor.save())
+
+            with fitz.open(dest) as saved_doc:
+                spans = []
+                for blk in saved_doc[0].get_text("dict").get("blocks", []):
+                    for line in blk.get("lines", []):
+                        for sp in line.get("spans", []):
+                            if sp.get("text", "").strip():
+                                spans.append(sp)
+
+                saved_bold = next(s for s in spans if "İzole" in s["text"].replace("\xa0", " "))
+                saved_reg = next(s for s in spans if "dona" in s["text"].replace("\xa0", " "))
+
+                # Baştaki Bold kısım stilini ve orijinal konumunu %100 korumalı
+                self.assertTrue(bool(saved_bold["flags"] & 16) or "bold" in saved_bold["font"].lower())
+                self.assertAlmostEqual(float(saved_bold["origin"][0]), float(bold_box["origin"][0]), delta=0.5)
+                self.assertAlmostEqual(float(saved_bold["origin"][1]), float(bold_box["origin"][1]), delta=0.5)
+                self.assertAlmostEqual(float(saved_bold["bbox"][2]), float(bold_box["bbox"][2]), delta=0.5)
+
+                # Düzenlenen Regular kısım yeni metni Regular olarak ve aynı taban çizgisinde tutmalı
+                self.assertFalse(bool(saved_reg["flags"] & 16))
+                self.assertAlmostEqual(float(saved_reg["origin"][1]), 120.0, delta=0.5)
+                self.assertNotIn("donanımı", saved_doc[0].get_text().replace("\xa0", " "))
+        finally:
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Discard):
+                editor.close_document()
+
 
 if __name__ == "__main__":
     unittest.main()
