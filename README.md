@@ -2,6 +2,20 @@
 
 Windows için PySide6 tabanlı PDF düzenleme, birleştirme ve evrensel dosya dönüştürme masaüstü uygulaması.
 
+## Tek Tıkla İndir (Kurulumsuz .exe)
+
+[Sayfa.exe İndir (Son Sürüm)](https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe)
+
+Doğrudan indirme bağlantısı: `https://github.com/Emingunler/sayfa/releases/latest/download/Sayfa.exe`
+
+## Tek Komutla Otomatik Kurulum (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/Emingunler/sayfa/main/kur.ps1 | iex
+```
+
+Bu komut uygulamayı `%LOCALAPPDATA%\Sayfa` klasörüne indirir, `.venv` sanal ortamını kurar, Masaüstüne **Sayfa** kısayolu ekler ve uygulamayı başlatır.
+
 ## Özellikler
 
 - **PDF Stüdyosu**
