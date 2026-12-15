@@ -1,14 +1,14 @@
 """Figma tarzı tuval, yüzen araç çubuğu ve gerçek metin/görsel/çizim düzenleme stüdyosu."""
-import html as html_lib
+from difflib import SequenceMatcher
 import math
 from pathlib import Path
 import re
 
 import pymupdf as fitz
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QIcon, QImage,
                            QKeySequence, QPainter, QPen, QPixmap, QPolygonF,
-                           QShortcut, QTextCharFormat)
+                           QShortcut, QTextCharFormat, QTextCursor, QTextFormat, QTextOption)
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
                                QFrame, QGraphicsDropShadowEffect, QGraphicsLineItem,
                                QGraphicsObject, QGraphicsPolygonItem, QGraphicsScene,
@@ -23,6 +23,99 @@ from .files import dropped_paths
 from .i18n import tr
 from .pdfmodel import FONT_FAMILIES, PdfModel, detect_font_style
 from .theme import get_palette_tokens
+
+PDF_PT_PROP = QTextFormat.UserProperty + 1
+PDF_SOURCE_PROP = QTextFormat.UserProperty + 2
+
+
+def _qt_length(text):
+    # QTextCursor konumları UTF-16 birimleriyle sayılır.
+    return len(text.encode("utf-16-le")) // 2
+
+
+class PdfTextEdit(QTextEdit):
+    activated = Signal()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.activated.emit()
+
+    def setPlainText(self, text):
+        if not self.acceptRichText() or self.document().isEmpty():
+            return super().setPlainText(text)
+        cursor = self.textCursor()
+        cursor.select(QTextCursor.Document)
+        self._replace_plain(cursor, text)
+
+    def insertFromMimeData(self, source):
+        if self.acceptRichText() and source.hasText() and not source.hasHtml():
+            self._replace_plain(self.textCursor(), source.text())
+        else:
+            super().insertFromMimeData(source)
+
+    def _replace_plain(self, cursor, text):
+        # Düz metin yapıştırırken değişmeyen başlıkların ve vurguların biçimini tut.
+        old = cursor.selectedText().replace("\u2029", "\n")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        start = cursor.selectionStart()
+        if not old:
+            cursor.insertText(text)
+        else:
+            cursor.beginEditBlock()
+            for op, i, j, a, b in reversed(SequenceMatcher(None, old, text).get_opcodes()):
+                if op == "equal":
+                    continue
+                pos = start + _qt_length(old[:i])
+                cursor.setPosition(pos)
+                if i < j or i == 0:
+                    cursor.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
+                fmt = cursor.charFormat()
+                cursor.setPosition(pos)
+                cursor.setPosition(pos + _qt_length(old[i:j]), QTextCursor.KeepAnchor)
+                cursor.insertText(text[a:b], fmt)
+            cursor.endEditBlock()
+        cursor.setPosition(start + _qt_length(text))
+        self.setTextCursor(cursor)
+
+
+class InPlaceTextEdit(PdfTextEdit):
+    """PDF sayfası üzerinde açılan canlı, otomatik satır kaydırmalı Zengin Metin editörü."""
+    commit_requested = Signal()
+    cancel_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("inlinePdfEditor")
+        self.setAcceptRichText(True)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFrameShape(QFrame.NoFrame)
+        self.document().setDocumentMargin(1.5)
+        self.hide()
+
+    def configure_appearance(self, bg_rgb=(1.0, 1.0, 1.0)):
+        r, g, b = (max(0, min(255, int(round(c * 255)))) for c in bg_rgb)
+        self.setStyleSheet(
+            f"QTextEdit#inlinePdfEditor {{"
+            f" background-color: rgb({r}, {g}, {b});"
+            f" border: 1.5px solid #3B82F6;"
+            f" border-radius: 3px;"
+            f" padding: 0px;"
+            f" selection-background-color: rgba(59, 130, 246, 0.35);"
+            f"}}"
+        )
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and (event.modifiers() & Qt.ControlModifier):
+            self.commit_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 def raster(page, scale):
@@ -524,14 +617,19 @@ class Editor(QWidget):
         self.selected_block = None
         self.selected_object = None
         self._size_manual_lock = False
-        self._font_family_manual_lock = False
         self._rich_mode = False
+        self._syncing_toolbar = False
+        self._inline_font_scale = 1.0
+        self._initial_paragraphs = []
+        self._source_formats = []
+        self._active_editor = None
         self.outline = None
         self.hover_outline = None
         self.image_placer = None
         self.zoom = 1.0
         self.tool = "select"
         self.spans = []
+        self.blocks = []
         self.page_images = []
         self.page_drawings = []
         self.current_pixmap = QPixmap()
@@ -633,7 +731,13 @@ class Editor(QWidget):
         self.view.region_selected.connect(self.apply_region)
         self.view.shape_drawn.connect(self.apply_shape)
         self.view.resized.connect(self.on_canvas_resized)
+        self.view.horizontalScrollBar().valueChanged.connect(self._position_inline_editor)
+        self.view.verticalScrollBar().valueChanged.connect(self._position_inline_editor)
         split.addWidget(self.view)
+
+        self.inline_editor = InPlaceTextEdit(self.view.viewport())
+        self.inline_editor.commit_requested.connect(self.apply)
+        self.inline_editor.cancel_requested.connect(self.clear_selection)
 
         self.draw_bar = DrawPropertyBar(self.view.viewport())
         self.draw_bar.confirm_image.connect(self.confirm_image_placement)
@@ -701,7 +805,12 @@ class Editor(QWidget):
         props.setSpacing(9)
         self.text_props_lbl = label(tr("text_props"), "heading")
         props.addWidget(self.text_props_lbl)
-        self.text = QTextEdit()
+        self.text = PdfTextEdit()
+        for widget in (self.inline_editor, self.text):
+            widget.textChanged.connect(self._sync_text_views)
+            widget.cursorPositionChanged.connect(self._sync_toolbar)
+            widget.selectionChanged.connect(self._sync_toolbar)
+            widget.activated.connect(self._sync_toolbar)
         self.text.setAcceptRichText(False)
         self.text.setAccessibleName(tr("text_content_acc"))
         self.text.setPlaceholderText(tr("text_placeholder"))
@@ -858,6 +967,7 @@ class Editor(QWidget):
         tokens = get_palette_tokens(theme_name)
         self.empty_icon.setPixmap(svg_icon("edit", tokens["accent"], 40).pixmap(40, 40))
         self.draw_bar.apply_theme(theme_name)
+        self._update_panel_contrast()
 
     def _setup_shortcuts(self):
         self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
@@ -944,6 +1054,7 @@ class Editor(QWidget):
     def on_canvas_resized(self):
         self.fit()
         self.position_floating()
+        self._position_inline_editor()
 
     def set_tool(self, tool):
         self.tool = tool
@@ -1158,6 +1269,7 @@ class Editor(QWidget):
         self.scene.clear()
         self.clear_selection()
         self.placement = ("text", None) if self.tool == "text" else None
+        self.blocks = self.model.paragraph_blocks(self.index)
         self.spans = self.model.style_runs(self.index)
         self.page_images = self.model.images(self.index)
         self.page_drawings = self.model.drawings(self.index)
@@ -1216,12 +1328,37 @@ class Editor(QWidget):
             self.scene.removeItem(self.hover_outline)
             self.hover_outline = None
 
+    def _apply_inline_char_format(self, fmt: QTextCharFormat):
+        if self._syncing_toolbar or not self._rich_mode:
+            return
+        widget = self._active_editor
+        cursor = widget.textCursor()
+        if cursor.hasSelection() or widget.document().isEmpty():
+            widget.mergeCurrentCharFormat(fmt)
+            return
+        # Seçim yoksa sadece imlecin bulunduğu biçim parçasını değiştir.
+        it = cursor.block().begin()
+        pos = max(cursor.block().position(), cursor.position() - 1)
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.position() <= pos < frag.position() + frag.length():
+                cursor.setPosition(frag.position())
+                cursor.setPosition(frag.position() + frag.length(), QTextCursor.KeepAnchor)
+                cursor.mergeCharFormat(fmt)
+                return
+            it += 1
+        widget.mergeCurrentCharFormat(fmt)
+
     def _on_size_edited(self, value):
-        self._size_manual_lock = True
-        if self._rich_mode and self.text.textCursor().hasSelection():
+        if self._syncing_toolbar:
+            return
+        if self._rich_mode:
             fmt = QTextCharFormat()
-            fmt.setFontPointSize(float(value))
-            self.text.textCursor().mergeCharFormat(fmt)
+            scale = self._inline_font_scale if self._active_editor is self.inline_editor else 1.0
+            fmt.setFontPointSize(max(0.5, float(value) * scale))
+            fmt.setProperty(PDF_PT_PROP, float(value))
+            self._apply_inline_char_format(fmt)
+        self._size_manual_lock = True
 
     def _set_size_programmatic(self, value):
         self.size.blockSignals(True)
@@ -1230,11 +1367,11 @@ class Editor(QWidget):
         self._size_manual_lock = False
 
     def _on_font_family_edited(self, _index):
-        self._font_family_manual_lock = True
-        if self._rich_mode and self.text.textCursor().hasSelection():
-            fmt = QTextCharFormat()
-            fmt.setFontFamilies([self.font_family.currentText()])
-            self.text.textCursor().mergeCharFormat(fmt)
+        if self._syncing_toolbar:
+            return
+        fmt = QTextCharFormat()
+        fmt.setFontFamilies([self.font_family.currentText()])
+        self._apply_inline_char_format(fmt)
 
     def _set_font_family_programmatic(self, family_name):
         self.font_family.blockSignals(True)
@@ -1243,29 +1380,78 @@ class Editor(QWidget):
         if family_name:
             self.font_family.setCurrentText(family_name)
         self.font_family.blockSignals(False)
-        self._font_family_manual_lock = False
 
     def _on_rich_bold_toggled(self, checked):
-        if self._rich_mode and self.text.textCursor().hasSelection():
-            fmt = QTextCharFormat()
-            fmt.setFontWeight(QFont.Bold if checked else QFont.Normal)
-            self.text.textCursor().mergeCharFormat(fmt)
+        if self._syncing_toolbar:
+            return
+        fmt = QTextCharFormat()
+        fmt.setFontWeight(QFont.Bold if checked else QFont.Normal)
+        self._apply_inline_char_format(fmt)
 
     def _on_rich_italic_toggled(self, checked):
-        if self._rich_mode and self.text.textCursor().hasSelection():
-            fmt = QTextCharFormat()
-            fmt.setFontItalic(bool(checked))
-            self.text.textCursor().mergeCharFormat(fmt)
+        if self._syncing_toolbar:
+            return
+        fmt = QTextCharFormat()
+        fmt.setFontItalic(bool(checked))
+        self._apply_inline_char_format(fmt)
+
+    def _sync_toolbar(self):
+        if self._syncing_toolbar or not self._rich_mode:
+            return
+        widget = self.sender()
+        self._active_editor = widget
+        self._syncing_toolbar = True
+        try:
+            fmt = widget.textCursor().charFormat()
+            pdf_pt = fmt.property(PDF_PT_PROP)
+            if isinstance(pdf_pt, (int, float)) and float(pdf_pt) > 0:
+                pt = float(pdf_pt)
+            else:
+                raw_pt = fmt.fontPointSize() or fmt.font().pointSizeF()
+                scale = self._inline_font_scale if widget is self.inline_editor else 1.0
+                pt = round(float(raw_pt) / max(0.05, scale), 1) if raw_pt > 0 else self.size.value()
+            with QSignalBlocker(self.size):
+                self.size.setValue(pt)
+
+            is_bold = fmt.fontWeight() >= QFont.DemiBold or fmt.font().bold()
+            is_italic = fmt.fontItalic() or fmt.font().italic()
+            self.bold_btn.blockSignals(True)
+            self.italic_btn.blockSignals(True)
+            self.bold_btn.setChecked(bool(is_bold))
+            self.italic_btn.setChecked(bool(is_italic))
+            self.bold_btn.blockSignals(False)
+            self.italic_btn.blockSignals(False)
+
+            families = fmt.fontFamilies() or []
+            fam = next((f for f in families if f), "") or fmt.font().family()
+            if fam:
+                self._set_font_family_programmatic(fam)
+
+            fg = fmt.foreground()
+            if fg.style() != Qt.NoBrush:
+                c = fg.color()
+                self.set_color(f"#{c.red():02x}{c.green():02x}{c.blue():02x}")
+        finally:
+            self._syncing_toolbar = False
 
     def clear_selection(self):
         self._clear_hover()
         if self.outline is not None:
             self.scene.removeItem(self.outline)
             self.outline = None
+        if hasattr(self, "inline_editor"):
+            self.inline_editor.blockSignals(True)
+            self.inline_editor.hide()
+            self.inline_editor.clear()
+            self.inline_editor.blockSignals(False)
         self.selected = self.anchor = self.selected_block = None
         self.selected_object = None
         self._rich_mode = False
-        self._font_family_manual_lock = False
+        self._inline_font_scale = 1.0
+        self._initial_paragraphs = []
+        self._source_formats = []
+        self._active_editor = None
+        self.text.setExtraSelections([])
         self.text.setAcceptRichText(False)
         self.text.clear()
         self._set_font_family_programmatic("Segoe UI")
@@ -1300,6 +1486,8 @@ class Editor(QWidget):
         )
 
     def pending(self):
+        if self._rich_mode:
+            return self._extract_rich_lines() != self._initial_paragraphs
         return self.text.isEnabled() and self.original != self.form_values()
 
     def set_color(self, color):
@@ -1312,10 +1500,9 @@ class Editor(QWidget):
         color = QColorDialog.getColor(QColor(self.color), self, tr("pick_text_color"))
         if color.isValid():
             self.set_color(color.name())
-            if self._rich_mode and self.text.textCursor().hasSelection():
-                fmt = QTextCharFormat()
-                fmt.setForeground(QColor(color.name()))
-                self.text.textCursor().mergeCharFormat(fmt)
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(color.name()))
+            self._apply_inline_char_format(fmt)
 
     def _hit_object(self, pdf_point):
         img_hits = [img for img in self.page_images if pdf_point in fitz.Rect(img["bbox"])]
@@ -1481,36 +1668,10 @@ class Editor(QWidget):
                 self.text.setFocus()
             return
 
-        hits = [item for item in self.spans if point in fitz.Rect(item["bbox"])]
-        if hits:
-            item = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
-            self.selected = item
-            self.selected_block = None
-            self._rich_mode = False
-            self.text.setAcceptRichText(False)
-            rect = fitz.Rect(item["bbox"])
-            span_info = self.model.span_at(self.index, point, item) or {}
-            self.text.setPlainText(item["text"].replace("\xa0", " "))
-            ui_family = span_info.get("exact_family") or span_info.get("family", "Segoe UI")
-            self._set_font_family_programmatic(ui_family)
-            self.bold_btn.blockSignals(True)
-            self.italic_btn.blockSignals(True)
-            self.bold_btn.setChecked(bool(span_info.get("bold", False)))
-            self.italic_btn.setChecked(bool(span_info.get("italic", False)))
-            self.bold_btn.blockSignals(False)
-            self.italic_btn.blockSignals(False)
-            self._set_size_programmatic(span_info.get("size", item["size"]))
-            self.set_color(span_info.get("color_hex", f"#{item['color'] & 0xffffff:06x}"))
-            box = (rect * page.rotation_matrix).normalize()
-            pen = QPen(QColor("#6366F1"), 1.5)
-            pen.setCosmetic(True)
-            self.outline = self.scene.addRect(
-                QRectF(box.x0, box.y0, box.width, box.height),
-                pen,
-                QBrush(QColor(99, 102, 241, 32)),
-            )
-            self.enable_form(True)
-            self.original = self.form_values()
+        blk_hits = [item for item in self.blocks if point in fitz.Rect(item["bbox"])]
+        if blk_hits:
+            block = min(blk_hits, key=lambda b: fitz.Rect(b["bbox"]).get_area())
+            self.open_inline_block_editor(block, click_pdf_point=point)
             return
 
         if self.tool == "select":
@@ -1531,6 +1692,206 @@ class Editor(QWidget):
                 return
         self.update_footer()
 
+    def _read_pdf_lines(self, block, point):
+        paragraphs = []
+        pos = 0
+        click_pos = 0
+        flow = block.get("is_scanned") and len(block["lines"]) > 1
+        for line in block["lines"]:
+            row = []
+            for span_no, span in enumerate(line["spans"]):
+                style = detect_font_style(span["font"], span["flags"])
+                text = span["text"].replace("\xa0", " ").replace("\xad", "-").replace("\u2010", "-")
+                size = span["size"]
+                if flow:
+                    text = line["flow_chunks"][span_no]
+                    if span["hidden"] and abs(size - block["size"]) < block["size"] * 0.1:
+                        size = block["size"]
+                fragment = {
+                    "text": text, "size": size, "color": f"#{span['color'] & 0xffffff:06x}",
+                    "font": span["font"], "flags": span["flags"],
+                    "family": style["exact_family"] or style["family"],
+                    "bold": style["bold"], "italic": style["italic"],
+                    "source": len(self._source_formats),
+                }
+                self._source_formats.append(fragment)
+                row.append(fragment)
+                rect = fitz.Rect(span["bbox"])
+                if point is not None and point in rect and rect.width > 0:
+                    offset = round(len(text) * (point.x - rect.x0) / rect.width)
+                    click_pos = pos + _qt_length(text[:max(1, offset)])
+                pos += _qt_length(text)
+            if flow and paragraphs:
+                paragraphs[0].extend(row)
+            else:
+                paragraphs.append(row)
+            if not flow:
+                pos += 1
+        return paragraphs, click_pos
+
+    def _load_rich_text(self, widget, paragraphs, position):
+        scale = self._inline_font_scale if widget is self.inline_editor else 1.0
+        with QSignalBlocker(widget):
+            widget.clear()
+            cursor = widget.textCursor()
+            for i, row in enumerate(paragraphs):
+                if i:
+                    cursor.insertBlock()
+                for frag in row:
+                    fmt = QTextCharFormat()
+                    fmt.setFontFamilies([frag["family"]])
+                    fmt.setFontPointSize(max(0.5, frag["size"] * scale))
+                    fmt.setProperty(PDF_PT_PROP, frag["size"])
+                    fmt.setProperty(PDF_SOURCE_PROP, frag["source"])
+                    fmt.setFontWeight(QFont.Bold if frag["bold"] else QFont.Normal)
+                    fmt.setFontItalic(frag["italic"])
+                    fmt.setForeground(QColor(frag["color"]))
+                    cursor.insertText(frag["text"], fmt)
+            cursor.setPosition(min(position, cursor.position()))
+            widget.setTextCursor(cursor)
+            widget.document().clearUndoRedoStacks()
+
+    def _update_panel_contrast(self):
+        """Sadece önizlemeyi renklendir. İmleç ve PDF gerçek rengi okumaya devam eder."""
+        if not self._rich_mode:
+            return
+
+        def luminance(color):
+            values = color.getRgbF()[:3]
+            linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in values]
+            return sum(v * w for v, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        palette = self.text.palette()
+        bg = luminance(palette.base().color())
+        selections = []
+        block = self.text.document().begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                it += 1
+                brush = frag.charFormat().foreground()
+                if brush.style() == Qt.NoBrush:
+                    continue
+                fg = luminance(brush.color())
+                if (max(fg, bg) + 0.05) / (min(fg, bg) + 0.05) < 4.5:
+                    # Birbirine bitişik ayrı Qt seçimleri bazı kelimeleri boyamaz.
+                    if selections and selections[-1].cursor.selectionEnd() == frag.position():
+                        overlay = selections[-1]
+                    else:
+                        overlay = QTextEdit.ExtraSelection()
+                        overlay.cursor = self.text.textCursor()
+                        overlay.cursor.setPosition(frag.position())
+                        overlay.format.setForeground(palette.text())
+                        selections.append(overlay)
+                    overlay.cursor.setPosition(frag.position() + frag.length(), QTextCursor.KeepAnchor)
+            block = block.next()
+        self.text.setExtraSelections(selections)
+
+    def _sync_text_views(self):
+        if not self._rich_mode:
+            return
+        self._active_editor = self.sender()
+        other = self.text if self._active_editor is self.inline_editor else self.inline_editor
+        position = self._active_editor.textCursor().position()
+        self._load_rich_text(other, self._extract_rich_lines(), position)
+        self._update_panel_contrast()
+        self._position_inline_editor()
+
+    def _inline_target_pdf_rect(self, block):
+        page = self.model.doc[self.index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        brect = fitz.Rect(block["bbox"]).normalize()
+        if block.get("is_scanned"):
+            return brect
+        right_limit = bounds.x1 - 4.0
+        has_right = False
+        for other in self.blocks:
+            if other.get("block_no") == block.get("block_no"):
+                continue
+            o = fitz.Rect(other["bbox"]).normalize()
+            if o.x0 >= brect.x1 - 2.0 and min(brect.y1, o.y1) - max(brect.y0, o.y0) > 2.0:
+                has_right = True
+                right_limit = min(right_limit, o.x0 - 3.0)
+        x0 = max(bounds.x0 + 1.0, brect.x0 - 2.0)
+        y0 = max(bounds.y0 + 1.0, brect.y0 - 2.0)
+        if has_right:
+            x1 = max(x0 + 28.0, right_limit)
+        else:
+            x1 = min(right_limit, max(brect.x1 + 24.0, bounds.x1 - max(20.0, bounds.width * 0.04)))
+        return fitz.Rect(x0, y0, x1, min(bounds.y1 - 2.0, brect.y1 + 6.0))
+
+    def _position_inline_editor(self):
+        if not self.model or self.selected_block is None or not self.inline_editor.isVisible():
+            return
+        page = self.model.doc[self.index]
+        wrap_pdf = self._inline_target_pdf_rect(self.selected_block)
+        base_pdf = fitz.Rect(self.selected_block["bbox"]).normalize()
+        wrap_scene = (wrap_pdf * page.rotation_matrix).normalize()
+        base_scene = (base_pdf * page.rotation_matrix).normalize()
+
+        tl = self.view.mapFromScene(QPointF(base_scene.x0 - 2.0, base_scene.y0 - 2.0))
+        br_wrap = self.view.mapFromScene(QPointF(wrap_scene.x1, wrap_scene.y1))
+        br_base = self.view.mapFromScene(QPointF(base_scene.x1 + 6.0, base_scene.y1 + 4.0))
+
+        vp = self.view.viewport().rect()
+        x = max(2, min(tl.x(), vp.width() - 48))
+        y = max(2, min(tl.y(), vp.height() - 32))
+        max_w = max(48, vp.width() - x - 4)
+        w = max(min(max_w, max(br_base.x() - x, br_wrap.x() - x)), min(max_w, 80))
+        w = min(max_w, w)
+
+        if self.selected_block.get("is_scanned"):
+            # Satır genişliğini sayfanın kenarı değil, taranmış sütun belirler.
+            w = min(max_w, max(40, br_base.x() - x))
+
+        self.inline_editor.document().setTextWidth(max(36, w - 6))
+        doc_h = int(math.ceil(self.inline_editor.document().size().height())) + 6
+        h = max(br_base.y() - y, doc_h, 24)
+        h = min(max(24, vp.height() - y - 4), h)
+        self.inline_editor.setGeometry(x, y, w, h)
+        self.inline_editor.raise_()
+
+    def open_inline_block_editor(self, block, click_pdf_point=None):
+        self.clear_selection()
+        self.selected_block = block
+        self.selected = block
+        self._rich_mode = True
+
+        page = self.model.doc[self.index]
+        view_scale = max(0.25, float(self.view.transform().m11()))
+        dpi = max(72.0, float(self.logicalDpiY() or 96.0))
+        self._inline_font_scale = view_scale * (72.0 / dpi)
+
+        paragraphs, position = self._read_pdf_lines(block, click_pdf_point)
+        bg = self.model._sample_background(page, fitz.Rect(block["bbox"]))
+        self.inline_editor.configure_appearance(bg)
+        self.inline_editor.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.inline_editor.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded if block.get("is_scanned") else Qt.ScrollBarAlwaysOff
+        )
+        self.text.setAcceptRichText(True)
+        self._active_editor = self.inline_editor
+        self._load_rich_text(self.text, paragraphs, position)
+        self._load_rich_text(self.inline_editor, paragraphs, position)
+        self.inline_editor.show()
+        self._position_inline_editor()
+
+        box = (fitz.Rect(block["bbox"]) * page.rotation_matrix).normalize()
+        pen = QPen(QColor("#3B82F6"), 1.2, Qt.DashLine)
+        pen.setCosmetic(True)
+        self.outline = self.scene.addRect(
+            QRectF(box.x0, box.y0, box.width, box.height),
+            pen,
+            QBrush(QColor(59, 130, 246, 18)),
+        )
+        self.enable_form(True)
+        self.status.setText(tr("block_edit_status"))
+        self._update_panel_contrast()
+        self._initial_paragraphs = self._extract_rich_lines()
+        self.original = self.form_values()
+        self.inline_editor.setFocus()
+
     def double_click_canvas(self, scene_point):
         if not self.model or self.image_placer is not None or self.tool not in ("select", "edit_text"):
             return
@@ -1543,85 +1904,28 @@ class Editor(QWidget):
         page = self.model.doc[self.index]
         point = pos * page.derotation_matrix
         del page
-        hits = [item for item in self.spans if point in fitz.Rect(item["bbox"])]
-        block = None
-        if hits:
-            item = min(hits, key=lambda s: fitz.Rect(s["bbox"]).get_area())
-            block = self.model.block_for_span(self.index, item)
-        if block is None:
-            blk_hits = [b for b in self.model.text_blocks(self.index) if point in fitz.Rect(b["bbox"])]
-            if blk_hits:
-                block = min(blk_hits, key=lambda b: fitz.Rect(b["bbox"]).get_area())
-        if block is not None:
-            self.select_block_for_editing(block)
+        blk_hits = [b for b in self.blocks if point in fitz.Rect(b["bbox"])]
+        if blk_hits:
+            block = min(blk_hits, key=lambda b: fitz.Rect(b["bbox"]).get_area())
+            self.open_inline_block_editor(block, click_pdf_point=point)
 
     def enter_block_edit_mode(self):
-        if not self.model or self.selected is None:
+        if not self.model:
             return
-        block = self.model.block_for_span(self.index, self.selected)
-        if block is not None:
-            self.select_block_for_editing(block)
+        if self.selected_block is not None:
+            self.inline_editor.setFocus()
+            return
+        if self.selected is not None:
+            block = self.model.block_for_span(self.index, self.selected)
+            if block is not None:
+                self.open_inline_block_editor(block)
 
     def select_block_for_editing(self, block):
-        self.clear_selection()
-        self.selected_block = block
-        self._rich_mode = True
-        self.text.setAcceptRichText(True)
+        self.open_inline_block_editor(block)
 
-        paragraphs = []
-        first_styled = None
-        for line in block.get("lines", []):
-            span_htmls = []
-            for sp in line.get("spans", []):
-                sp_text = sp.get("text", "").replace("\xa0", " ")
-                if not sp_text:
-                    continue
-                style = detect_font_style(sp.get("font", ""), int(sp.get("flags", 0)))
-                fam = style.get("exact_family") or style.get("family", "Segoe UI")
-                color_hex = f"#{int(sp.get('color', 0)) & 0xffffff:06x}"
-                pt_size = float(sp.get("size", 12.0))
-                weight = 700 if style["bold"] else 400
-                fstyle = "italic" if style["italic"] else "normal"
-                if first_styled is None and sp_text.strip():
-                    first_styled = (fam, style["bold"], style["italic"], pt_size, color_hex)
-                span_htmls.append(
-                    f"<span style=\"color:{color_hex}; font-size:{pt_size:.2f}pt; "
-                    f"font-weight:{weight}; font-style:{fstyle}; font-family:'{html_lib.escape(fam)}';\">"
-                    f"{html_lib.escape(sp_text)}</span>"
-                )
-            if span_htmls:
-                paragraphs.append(f"<p style=\"margin:0;\">{''.join(span_htmls)}</p>")
-
-        self.text.setHtml("".join(paragraphs))
-
-        if first_styled is not None:
-            fam, is_bold, is_italic, pt_size, color_hex = first_styled
-            self._set_font_family_programmatic(fam)
-            self.bold_btn.blockSignals(True)
-            self.italic_btn.blockSignals(True)
-            self.bold_btn.setChecked(is_bold)
-            self.italic_btn.setChecked(is_italic)
-            self.bold_btn.blockSignals(False)
-            self.italic_btn.blockSignals(False)
-            self._set_size_programmatic(pt_size)
-            self.set_color(color_hex)
-
-        page = self.model.doc[self.index]
-        box = (fitz.Rect(block["bbox"]) * page.rotation_matrix).normalize()
-        pen = QPen(QColor("#3B82F6"), 1.5, Qt.DashLine)
-        pen.setCosmetic(True)
-        self.outline = self.scene.addRect(
-            QRectF(box.x0, box.y0, box.width, box.height),
-            pen,
-            QBrush(QColor(59, 130, 246, 28)),
-        )
-        self.enable_form(True)
-        self.status.setText(tr("block_edit_status"))
-        self.original = self.form_values()
-
-    def _extract_rich_lines(self):
-        doc = self.text.document()
-        rich_lines = []
+    def _extract_rich_paragraphs(self, widget, font_scale=1.0):
+        doc = widget.document()
+        rich_paragraphs = []
         blk = doc.begin()
         while blk.isValid():
             frags = []
@@ -1633,27 +1937,42 @@ class Editor(QWidget):
                     fg = fmt.foreground()
                     c = fg.color() if fg.style() != Qt.NoBrush else QColor("#000000")
                     color_hex = f"#{c.red():02x}{c.green():02x}{c.blue():02x}"
-                    pt = fmt.fontPointSize()
-                    if pt <= 0:
-                        pt = fmt.font().pointSizeF()
-                    if pt <= 0:
-                        pt = self.size.value()
+                    pdf_pt_prop = fmt.property(PDF_PT_PROP)
+                    if isinstance(pdf_pt_prop, (int, float)) and float(pdf_pt_prop) > 0:
+                        pt = float(pdf_pt_prop)
+                    else:
+                        raw_pt = fmt.fontPointSize() or fmt.font().pointSizeF()
+                        pt = round(float(raw_pt) / max(0.05, font_scale), 2) if raw_pt > 0 else self.size.value()
                     is_bold = fmt.fontWeight() >= QFont.DemiBold or fmt.font().bold()
                     is_italic = fmt.fontItalic() or fmt.font().italic()
-                    families = fmt.fontFamilies() if hasattr(fmt, "fontFamilies") else []
+                    families = fmt.fontFamilies() or []
                     fam = next((f for f in families if f), "") or fmt.font().family() or "Segoe UI"
+                    source = fmt.property(PDF_SOURCE_PROP)
+                    original = {}
+                    if isinstance(source, int) and 0 <= source < len(self._source_formats):
+                        original = self._source_formats[source]
+                    same_family = original.get("family") == fam
+                    flags = original.get("flags", 0) & ~18 if same_family else 0
                     frags.append({
+                        "source": source,
+                        "font": original.get("font", "") if same_family else "",
                         "text": frag.text().replace("\xa0", " "),
                         "size": float(pt),
                         "color": color_hex,
                         "bold": bool(is_bold),
                         "italic": bool(is_italic),
                         "family": fam,
+                        "flags": flags | (16 if is_bold else 0) | (2 if is_italic else 0),
                     })
                 it += 1
-            rich_lines.append(frags)
+            rich_paragraphs.append(frags)
             blk = blk.next()
-        return rich_lines
+        return rich_paragraphs
+
+    def _extract_rich_lines(self):
+        if self._active_editor is self.inline_editor:
+            return self._extract_rich_paragraphs(self.inline_editor, self._inline_font_scale)
+        return self._extract_rich_paragraphs(self.text, 1.0)
 
     def delete_selected(self):
         if not self.model:
@@ -1678,32 +1997,51 @@ class Editor(QWidget):
     def apply(self, checked=False, delete=False):
         if self.selected_block is not None:
             try:
-                rich_lines = [] if delete else self._extract_rich_lines()
-                self.model.change_rich_block(self.index, self.selected_block, rich_lines)
+                use_auto_fit = self.auto_fit_cb.isChecked() and not self._size_manual_lock
+                rich_paragraphs = [] if delete else self._extract_rich_lines()
+                if not delete and rich_paragraphs == self._initial_paragraphs:
+                    self.clear_selection()
+                    return True
+
+                self.model.replace_block_html(
+                    self.index,
+                    self.selected_block,
+                    rich_paragraphs,
+                    auto_fit=use_auto_fit,
+                    original=self._initial_paragraphs,
+                )
                 self.render()
                 return True
             except Exception as exc:
                 self.alert(exc)
                 return False
+
         if self.selected is None and self.anchor is None:
             return True
         try:
             use_auto_fit = self.auto_fit_cb.isChecked() and not self._size_manual_lock
-            chosen_family = (
-                self.font_family.currentText()
-                if (self.selected is None or self._font_family_manual_lock)
-                else None
-            )
-            self.model.change_text(
+            chosen_family = self.font_family.currentText()
+            if delete:
+                rich_paragraphs = []
+            else:
+                lines = self.text.toPlainText().splitlines() or [""]
+                rich_paragraphs = [
+                    [{
+                        "text": line,
+                        "size": float(self.size.value()),
+                        "color": self.color,
+                        "bold": bool(self.bold_btn.isChecked()),
+                        "italic": bool(self.italic_btn.isChecked()),
+                        "family": chosen_family,
+                        "flags": (16 if self.bold_btn.isChecked() else 0) | (2 if self.italic_btn.isChecked() else 0),
+                    }]
+                    for line in lines
+                ]
+            self.model.replace_block_html(
                 self.index,
-                self.selected,
-                "" if delete else self.text.toPlainText(),
-                self.size.value(),
-                self.color,
-                self.anchor,
-                font_family=chosen_family,
-                bold=self.bold_btn.isChecked(),
-                italic=self.italic_btn.isChecked(),
+                None,
+                rich_paragraphs,
+                origin=self.anchor,
                 auto_fit=use_auto_fit,
             )
             self.render()

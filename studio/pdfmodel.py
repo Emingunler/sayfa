@@ -1,5 +1,6 @@
 """PyMuPDF tabanlı PDF belge modeli: satır bazlı gerçek silme, düzenleme, beyaz kapatıcı ve vurgulama."""
 from contextlib import contextmanager
+import html as html_lib
 import io
 import math
 import os
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFont
 import pymupdf as fitz
 
 
@@ -111,13 +112,13 @@ def _get_system_fonts_index(fonts_dir: Path):
                 continue
             _FONT_OBJ_CACHE[str(p)] = fobj
             lower_name = internal_name.lower()
-            is_bold = False
-            is_italic = False
+            is_bold = bool(fobj.flags["bold"])
+            is_italic = bool(fobj.flags["italic"])
             display_family = internal_name
             for token, (b_flag, i_flag) in _STYLE_QUALIFIERS:
                 suffix = " " + token
                 if lower_name.endswith(suffix):
-                    is_bold, is_italic = b_flag, i_flag
+                    is_bold, is_italic = is_bold or b_flag, is_italic or i_flag
                     display_family = internal_name[: len(internal_name) - len(suffix)].strip()
                     break
             fam_key = re.sub(r"[^a-z0-9]", "", display_family.lower())
@@ -189,11 +190,10 @@ def resolve_exact_system_font(font_name: str = "", bold: bool = False, italic: b
     if entry is None:
         return (None, None)
 
-    files = entry["files"]
-    for variant in ((bool(bold), bool(italic)), (bool(bold), False), (False, bool(italic)), (False, False)):
-        path = files.get(variant)
-        if path is not None and path.is_file() and _font_supports_text(path, text):
-            return (path, entry["display"])
+    # Örneğin Tahoma Italic yoksa normal Tahoma'yı birebir eşleşme sayma.
+    path = entry["files"].get((bool(bold), bool(italic)))
+    if path is not None and path.is_file() and _font_supports_text(path, text):
+        return (path, entry["display"])
     return (None, None)
 
 
@@ -256,8 +256,10 @@ def _pick_font(flags=0, font_name="", family=None, bold=None, italic=None, text=
 
     chosen_family = family if family in _FONT_MAP else detected["family"]
     family_files = _FONT_MAP.get(chosen_family, _FONT_MAP["Segoe UI"])
+    # Eksik kalın/italik yüzü normal yazıya düşürmeden önce eşdeğer yüz ara.
     candidates = [
         family_files.get((is_bold, is_italic)),
+        *(_FONT_MAP[name][is_bold, is_italic] for name in ("Arial", "Segoe UI", "Calibri")),
         family_files.get((is_bold, False)),
         family_files.get((False, is_italic)),
         family_files.get((False, False)),
@@ -296,6 +298,75 @@ def _hex_to_rgb(color):
     if len(value) != 6:
         return (0.23, 0.51, 0.96)
     return tuple(int(value[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+def resolve_font_file_for_html(font_name="", family=None, bold=False, italic=False, flags=0, text=""):
+    """PDF span/aile bilgisini C:\\Windows\\Fonts altındaki gerçek .ttf dosyası ve @font-face takma adına eşler."""
+    ttf_path = _pick_font(flags=flags, font_name=font_name, family=family, bold=bold, italic=italic, text=text)
+    alias = "SayfaFont_" + re.sub(r"[^A-Za-z0-9]", "_", ttf_path.stem)
+    return ttf_path, alias
+
+
+def _fragment_font(frag, embedded):
+    key = (frag.get("font"), bool(frag.get("bold")), bool(frag.get("italic")))
+    text = frag["text"]
+    for path, font in embedded.get(key, ()):
+        if all(font.has_glyph(ord(ch)) for ch in set(text) if not ch.isspace()):
+            return path
+    return _pick_font(flags=frag.get("flags", 0), font_name=key[0] or "",
+                      family=None if key[0] else frag.get("family"),
+                      bold=key[1], italic=key[2], text=text)
+
+
+def build_html_and_css(rich_paragraphs, default_line_height=1.22, embedded=None):
+    """Zengin metin paragraf listesini PyMuPDF insert_htmlbox için temiz HTML, CSS ve Archive font dizinine çevirir."""
+    fonts_dir = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    face_rules = {}
+    para_htmls = []
+
+    for fragments in rich_paragraphs:
+        span_htmls = []
+        for frag in fragments:
+            frag_text = (frag.get("text") or "").replace("\xa0", " ")
+            if not frag_text:
+                continue
+            pt_size = max(4.0, float(frag.get("size", 11.0)))
+            color_hex = frag.get("color") or "#000000"
+            if not color_hex.startswith("#"):
+                color_hex = "#000000"
+            is_bold = bool(frag.get("bold", False))
+            is_italic = bool(frag.get("italic", False))
+            ttf_path = _fragment_font(frag, embedded or {})
+            alias = "SayfaFont_" + re.sub(r"[^A-Za-z0-9]", "_", ttf_path.stem)
+            rule_key = (alias, ttf_path.name, is_bold, is_italic)
+            if rule_key not in face_rules:
+                weight_css = "bold" if is_bold else "normal"
+                style_css = "italic" if is_italic else "normal"
+                face_rules[rule_key] = (
+                    f"@font-face {{ font-family: '{alias}'; src: url('{ttf_path.name}'); "
+                    f"font-weight: {weight_css}; font-style: {style_css}; }}"
+                )
+
+            escaped = html_lib.escape(frag_text).replace("  ", " &nbsp;")
+            weight_css = "bold" if is_bold else "normal"
+            style_css = "italic" if is_italic else "normal"
+            span_htmls.append(
+                f"<span style=\"font-family:'{alias}'; font-size:{pt_size:.2f}pt; "
+                f"font-weight:{weight_css}; font-style:{style_css}; color:{color_hex};\">"
+                f"{escaped}</span>"
+            )
+
+        if span_htmls:
+            para_htmls.append(f"<p>{''.join(span_htmls)}</p>")
+        else:
+            para_htmls.append("<p>&nbsp;</p>")
+
+    css = (
+        "\n".join(face_rules.values())
+        + f"\nbody, p {{ margin: 0; padding: 0; line-height: {default_line_height}; }}\n"
+        + "p { margin-bottom: 1pt; }\n"
+    )
+    return "".join(para_htmls), css, fonts_dir
 
 
 class PdfModel:
@@ -494,18 +565,244 @@ class PdfModel:
                 })
         return result
 
+    def is_scanned_page(self, index) -> bool:
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        page_area = max(1.0, bounds.get_area())
+        for info in page.get_image_info():
+            rect = (fitz.Rect(info["bbox"]).normalize() & bounds).normalize()
+            if not rect.is_empty and rect.get_area() / page_area >= 0.85:
+                return True
+        return False
+
+    def paragraph_blocks(self, index):
+        """page.get_text('dict') hiyerarşisinden paragraf/sütun bloklarını satır ve span stilleriyle çıkarır."""
+        page = self.doc[index]
+        flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+        blocks = page.get_text("dict", flags=flags).get("blocks", [])
+        scanned = self.is_scanned_page(index)
+        result = []
+        uid = 0
+
+        for src_block_no, block in enumerate(blocks):
+            if block.get("type") != 0:
+                continue
+            raw_lines = []
+            for src_line_no, line in enumerate(block.get("lines", [])):
+                spans = [s for s in line.get("spans", []) if s.get("text", "")]
+                if not any(s["text"].strip() for s in spans):
+                    continue
+                direction = tuple(line.get("dir", (1.0, 0.0)))
+                horizontal = abs(direction[0] - 1.0) < 0.05 and abs(direction[1]) < 0.05
+
+                # Aynı satırda geniş yatay boşlukla ayrılan ayrı sütunları böl
+                if horizontal and len(spans) > 1:
+                    groups = []
+                    cur_group = [spans[0]]
+                    cur_rect = fitz.Rect(spans[0]["bbox"]).normalize()
+                    for sp in spans[1:]:
+                        sp_rect = fitz.Rect(sp["bbox"]).normalize()
+                        gap = sp_rect.x0 - cur_rect.x1
+                        max_sz = max(float(cur_group[-1].get("size", 11.0)), float(sp.get("size", 11.0)))
+                        if gap > max(max_sz * 2.0, 24.0):
+                            groups.append(cur_group)
+                            cur_group = [sp]
+                            cur_rect = sp_rect
+                        else:
+                            cur_group.append(sp)
+                            cur_rect |= sp_rect
+                    groups.append(cur_group)
+                else:
+                    groups = [spans]
+
+                for g_spans in groups:
+                    if not any(s["text"].strip() for s in g_spans):
+                        continue
+                    g_rect = fitz.Rect(g_spans[0]["bbox"]).normalize()
+                    for gs in g_spans[1:]:
+                        g_rect |= fitz.Rect(gs["bbox"]).normalize()
+                    raw_lines.append({
+                        "line_no": src_line_no,
+                        "bbox": (g_rect.x0, g_rect.y0, g_rect.x1, g_rect.y1),
+                        "direction": direction,
+                        "spans": [
+                            {
+                                "kind": "span",
+                                "text": s["text"],
+                                "bbox": tuple(s["bbox"]),
+                                "origin": tuple(s.get("origin", (s["bbox"][0], s["bbox"][3]))),
+                                "size": float(s["size"]),
+                                "color": int(s["color"]),
+                                "flags": int(s.get("flags", 0)),
+                                "font": s.get("font", ""),
+                                "direction": direction,
+                                "block_no": src_block_no,
+                                "line_no": src_line_no,
+                                "span_no": span_no,
+                                "hidden": s.get("alpha", 255) == 0,
+                            }
+                            for span_no, s in enumerate(g_spans)
+                        ],
+                    })
+
+            if not raw_lines:
+                continue
+
+            if scanned:
+                line_groups = [[ln] for ln in raw_lines]
+            else:
+                # Yatay örtüşmesi olmayan ayrı sütun gruplarını ayır; aynı taban çizgisindeki karışık puntolu yakın parçaları aynı satırda birleştir
+                line_groups = []
+                for ln in raw_lines:
+                    lrect = fitz.Rect(ln["bbox"]).normalize()
+                    placed = False
+                    for grp in line_groups:
+                        grect = fitz.Rect(grp[0]["bbox"]).normalize()
+                        for gl in grp[1:]:
+                            grect |= fitz.Rect(gl["bbox"]).normalize()
+                        horiz_ov = min(grect.x1, lrect.x1) - max(grect.x0, lrect.x0)
+                        same_row_line = None
+                        for gl in grp:
+                            gl_rect = fitz.Rect(gl["bbox"]).normalize()
+                            vert_ov = min(gl_rect.y1, lrect.y1) - max(gl_rect.y0, lrect.y0)
+                            if vert_ov > min(gl_rect.height, lrect.height) * 0.4:
+                                gap = max(lrect.x0 - gl_rect.x1, gl_rect.x0 - lrect.x1)
+                                max_sz = max(
+                                    float(gl["spans"][-1]["size"]) if gl.get("spans") else 11.0,
+                                    float(ln["spans"][0]["size"]) if ln.get("spans") else 11.0,
+                                )
+                                if gap <= max(max_sz * 1.6, 24.0):
+                                    same_row_line = gl
+                                    break
+                        if same_row_line is not None:
+                            if lrect.x0 >= fitz.Rect(same_row_line["bbox"]).x0:
+                                same_row_line["spans"].extend(ln["spans"])
+                            else:
+                                same_row_line["spans"] = ln["spans"] + same_row_line["spans"]
+                            merged_rect = fitz.Rect(same_row_line["bbox"]).normalize() | lrect
+                            same_row_line["bbox"] = (merged_rect.x0, merged_rect.y0, merged_rect.x1, merged_rect.y1)
+                            placed = True
+                            break
+                        if horiz_ov > 2.0 or abs(lrect.x0 - grect.x0) < 28.0:
+                            # Başlık ve gövde aynı PDF bloğunda olsa bile ayrı düzenlenir.
+                            prev = max(grp[-1]["spans"], key=lambda sp: len(sp["text"].strip()))
+                            cur = max(ln["spans"], key=lambda sp: len(sp["text"].strip()))
+                            if max(prev["size"], cur["size"]) > min(prev["size"], cur["size"]) * 1.18:
+                                continue
+                            grp.append(ln)
+                            placed = True
+                            break
+                    if not placed:
+                        line_groups.append([ln])
+
+            for grp in line_groups:
+                b_rect = fitz.Rect(grp[0]["bbox"]).normalize()
+                for gl in grp[1:]:
+                    b_rect |= fitz.Rect(gl["bbox"]).normalize()
+                all_grp_spans = [sp for gl in grp for sp in gl["spans"] if sp.get("text", "").strip()]
+                dominant = max(all_grp_spans, key=lambda s: len(s["text"].strip())) if all_grp_spans else grp[0]["spans"][0]
+                joined_text = "\n".join("".join(s["text"] for s in gl["spans"]) for gl in grp)
+                result.append({
+                    "kind": "block",
+                    "block_no": uid,
+                    "src_block_no": src_block_no,
+                    "bbox": (b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1),
+                    "direction": grp[0]["direction"],
+                    "is_scanned": scanned,
+                    "lines": grp,
+                    "text": joined_text,
+                    "size": float(dominant["size"]),
+                    "color": int(dominant["color"]),
+                    "flags": int(dominant.get("flags", 0)),
+                    "font": dominant.get("font", ""),
+                    "origin": tuple(dominant.get("origin", (b_rect.x0, b_rect.y1))),
+                })
+                uid += 1
+
+        return self._scan_paragraphs(result) if scanned else result
+
+    @staticmethod
+    def _scan_paragraphs(rows):
+        """OCR'nin yapay blok sınırlarından bağımsız olarak aynı sütundaki satırları birleştir."""
+        def follows(group, current):
+            prev = group["lines"][-1]
+            a, b = fitz.Rect(prev["bbox"]), fitz.Rect(current["bbox"])
+            em = group["size"]
+            if current["direction"] != (1.0, 0.0) or group["direction"] != current["direction"]:
+                return False
+            if not (0.82 * em < current["size"] < 1.2 * em and 0.8 * em < b.y0 - a.y0 < 1.52 * em):
+                return False
+            # İlk satır girintisi sola dönebilir. Yeni bir sağ girinti yeni paragraftır.
+            indent = b.x0 - group["bbox"][0]
+            if not -2.8 * em <= indent <= 0.65 * em or (len(group["lines"]) > 1 and indent < -0.65 * em):
+                return False
+            text = "".join(sp["text"] for sp in prev["spans"]).strip()
+            following = current["text"].strip()
+            if (not text or not following or text.isupper() or following.isupper()
+                    or re.match(r"^(?:[•▪●]|\d+[.)]\s)", following)):
+                return False
+            column_right = max(group["bbox"][2], b.x1)
+            if a.width < 9 * em or a.x1 < column_right - max(3 * em, a.width * 0.22):
+                return False
+            if text.endswith((".", "!", "?")) and following[0].isupper():
+                if (abs(a.x1 - b.x1) > max(3 * em, a.width * 0.22)
+                        or current["src_block_no"] != prev["spans"][0]["block_no"]):
+                    return False
+            return True
+
+        groups = []
+        for row in sorted(rows, key=lambda r: (r["bbox"][1], r["bbox"][0])):
+            match = next((g for g in reversed(groups) if follows(g, row)), None)
+            if match is None:
+                groups.append(row)
+            else:
+                match["lines"].extend(row["lines"])
+                match["bbox"] = tuple(fitz.Rect(match["bbox"]) | fitz.Rect(row["bbox"]))
+
+        for group in groups:
+            lines = group["lines"]
+            if len(lines) == 1:
+                continue
+            spans = [sp for line in lines for sp in line["spans"]]
+            group["size"] = float(np.median([sp["size"] for sp in spans]))
+            # OCR bazen tek başına duran bir veya iki harfi kalın diye etiketler.
+            # Yalnızca gizli katmandaki, iki normal parça arasındaki bu sapmayı düzelt.
+            for prev, sp, nxt in zip(spans, spans[1:], spans[2:]):
+                if (sp["hidden"] and sp["flags"] & 16 and len(sp["text"].strip()) <= 2
+                        and prev["hidden"] and nxt["hidden"] and prev["font"] == nxt["font"]
+                        and not prev["flags"] & 18 and sp["font"].split("-")[0] == prev["font"].split("-")[0]):
+                    sp["font"] = prev["font"]
+                    sp["flags"] &= ~16
+            parts = []
+            for i, line in enumerate(lines):
+                chunks = [sp["text"].replace("\xa0", " ").replace("\xad", "-").replace("\u2010", "-")
+                          for sp in line["spans"]]
+                if i + 1 < len(lines):
+                    # Baskıdaki satır sonu hecesi, düzenleme sırasında kelimenin parçasıdır.
+                    tail = chunks[-1].rstrip()
+                    following = lines[i + 1]["spans"][0]["text"].lstrip()
+                    if tail.endswith("-") and following[:1].islower():
+                        chunks[-1] = tail[:-1]
+                    else:
+                        chunks[-1] = tail + " "
+                line["flow_chunks"] = chunks
+                parts.append("".join(chunks))
+            group["text"] = "".join(parts)
+        return groups
+
     def block_for_span(self, index, span_item):
         if span_item is None:
             return None
-        blocks = self.text_blocks(index)
-        target_block_no = span_item.get("block_no")
-        if target_block_no is not None:
-            for blk in blocks:
-                if blk["block_no"] == target_block_no:
-                    return blk
+        blocks = self.paragraph_blocks(index)
         target_rect = fitz.Rect(span_item["bbox"]).normalize()
         hits = [blk for blk in blocks if fitz.Rect(blk["bbox"]).intersects(target_rect)]
-        return min(hits, key=lambda b: fitz.Rect(b["bbox"]).get_area()) if hits else None
+        if hits:
+            return min(hits, key=lambda b: fitz.Rect(b["bbox"]).get_area())
+        target_block_no = span_item.get("block_no")
+        for blk in blocks:
+            if blk.get("src_block_no") == target_block_no or blk["block_no"] == target_block_no:
+                return blk
+        return None
 
     def span_at(self, index, point, line=None):
         """Verilen PDF koordinatındaki span stil, punto ve renk bilgilerini döndürür."""
@@ -709,7 +1006,7 @@ class PdfModel:
             return start_idx + min(len(sub) - 1, r0 + 2)
         return start_idx + (r0 + r1) // 2
 
-    def _wipe_scanned_line(self, index, rect, all_lines, bounds):
+    def _wipe_scanned_line(self, index, rect, all_lines, bounds, cuts=(None, None), row_height=None):
         page = self.doc[index]
         rect = fitz.Rect(rect).normalize()
         prev_rect = None
@@ -779,7 +1076,7 @@ class PdfModel:
         row_ink = ink_map.sum(axis=1)
         ocr_y0_px = max(0, min(h_px - 1, int(round((rect.y0 - search_top) * scale))))
         ocr_y1_px = max(ocr_y0_px + 1, min(h_px - 1, int(round((rect.y1 - search_top) * scale))))
-        ocr_h_px = max(1, ocr_y1_px - ocr_y0_px)
+        ocr_h_px = max(1, round(row_height * scale) if row_height else ocr_y1_px - ocr_y0_px)
 
         top_px = self._find_valley_y(row_ink, 0, min(h_px - 1, ocr_y0_px + int(ocr_h_px * 0.22)), "top")
         bot_px = self._find_valley_y(row_ink, max(0, ocr_y1_px - int(ocr_h_px * 0.22)), h_px - 1, "bottom")
@@ -830,6 +1127,20 @@ class PdfModel:
             else:
                 x1_px = w_px - 1
 
+        # OCR kutuları harf kenarlarını tam izlemiyor. Kesimi en yakın beyaz aralığa taşı.
+        def gutter(x):
+            pos = round((x - unrot_band.x0) * scale)
+            runs = np.flatnonzero(np.diff(np.r_[0, col_ink == 0, 0])).reshape(-1, 2)
+            centers = [(a + b) // 2 for a, b in runs if b - a >= 3 and a - 6 <= pos <= b + 6]
+            return min(centers, key=lambda c: abs(c - pos), default=None)
+
+        left, right = cuts
+        if left is not None:
+            x0_px = gutter(left)
+        if right is not None:
+            x1_px = gutter(right)
+        if x0_px is None or x1_px is None or x0_px >= x1_px:
+            return None
         clean_x0 = unrot_band.x0 + x0_px / scale
         clean_x1 = unrot_band.x0 + x1_px / scale
         clean_rect = (fitz.Rect(clean_x0, y_top, clean_x1, y_bot) & bounds).normalize()
@@ -889,6 +1200,7 @@ class PdfModel:
             buf = io.BytesIO()
             Image.fromarray(full_patch, "RGB").save(buf, format="PNG")
             self.doc[index].insert_image(clean_rect, stream=buf.getvalue(), keep_proportion=False)
+        return clean_rect
 
     def change_text(
         self,
@@ -1103,6 +1415,600 @@ class PdfModel:
                         morph=(origin, fitz.Matrix(angle)),
                     )
         return applied_size
+
+    def _embedded_fonts(self, page, rows):
+        """Yüklü olmayan yazı tiplerinde PDF'in kullanılabilir TrueType yüzlerini ara."""
+        def key(name):
+            name = re.sub(r"[^a-z0-9]", "", _strip_subset_prefix(name).lower())
+            return re.sub(r"(?:psmt|mt|regular)$", "", name)
+
+        needed = {}
+        for row in rows:
+            for frag in row:
+                name = frag.get("font")
+                if not name:
+                    continue
+                bold, italic = bool(frag.get("bold")), bool(frag.get("italic"))
+                if not resolve_exact_system_font(name, bold, italic, frag["text"])[0]:
+                    needed[key(name)] = name
+        result = {}
+        if not needed:
+            return result
+        for xref, ext, _, base, *_ in page.get_fonts():
+            name = needed.get(key(base))
+            if not name or ext != "ttf" or not xref:
+                continue
+            try:
+                data = self.doc.extract_font(xref)[3]
+                if not data:
+                    continue
+                font = fitz.Font(fontbuffer=data)
+            except (ValueError, RuntimeError):
+                continue
+            path = Path(self.work.name) / f"face_{xref}.ttf"
+            path.write_bytes(data)
+            style = (name, bool(font.flags["bold"]), bool(font.flags["italic"]))
+            result.setdefault(style, []).append((path, font))
+        return result
+
+    def _edit_line_ends(self, index, block, before, after, others, bounds, embedded):
+        """Sığan düzenlemelerde değişmeyen satırları ve satır başlarını PDF'te bırak."""
+        lines = block["lines"]
+        if (block.get("is_scanned") or len(before) != len(after) or len(lines) != len(after)
+                or any(tuple(line["direction"]) != (1.0, 0.0) for line in lines)):
+            return False
+
+        targets = []
+        writes = []
+        for line, original, edited in zip(lines, before, after):
+            if original == edited:
+                continue
+            spans = line["spans"]
+            if len(spans) != len(original):
+                return False
+            start = 0
+            while start < min(len(original), len(edited)) and original[start] == edited[start]:
+                start += 1
+            if start == len(spans):
+                return False
+
+            first = spans[start]
+            x, y = first["origin"]
+            if any(abs(sp["origin"][1] - y) > 0.5 for sp in spans[start:]):
+                return False
+            rect = fitz.Rect(first["bbox"])
+            for sp in spans[start + 1:]:
+                rect |= fitz.Rect(sp["bbox"])
+            neighbors = others + [ln for ln in lines if ln is not line] + spans[:start]
+            target = self._tighten_span_bounds(rect, neighbors, bounds)
+            if target.is_empty or any(target.intersects(fitz.Rect(sp["bbox"])) for sp in neighbors):
+                return False
+            targets.append(target)
+
+            limit = bounds.x1 - 4
+            for other in others:
+                box = fitz.Rect(other["bbox"])
+                if box.x0 >= rect.x1 - 2 and box.y0 < y < box.y1:
+                    limit = min(limit, box.x0 - 3)
+            max_size = max(sp["size"] for sp in spans)
+            for frag in edited[start:]:
+                text, size = frag["text"], frag["size"]
+                # Karmaşık yazılarda glif şekillendirmeyi HTML motoruna bırak.
+                if size > max_size + 0.1 or not text.isprintable() or re.search(r"[\u0590-\u1cff]", text):
+                    return False
+                path = _fragment_font(frag, embedded)
+                font = _FONT_OBJ_CACHE.get(str(path)) or fitz.Font(fontfile=str(path))
+                if not all(font.has_glyph(ord(ch)) for ch in set(text) if not ch.isspace()):
+                    return False
+                writes.append(((x, y), text, path, size, frag["color"]))
+                x += font.text_length(text, fontsize=size)
+                if x > limit:
+                    return False
+
+        if not targets:
+            return False
+        with self.edit("Metin düzenleme"):
+            with self._preserve_annots(index) as page:
+                for rect in targets:
+                    page.add_redact_annot(rect, fill=False)
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+            page = self.doc[index]
+            for pos, text, path, size, color in writes:
+                written = page.insert_text(pos, text, fontfile=str(path), fontname=f"Sayfa_{path.stem}",
+                                           fontsize=size, color=_hex_to_rgb(color))
+                if not written and text.strip():
+                    raise ValueError("Metin sayfaya sığmıyor. Yazı boyutunu küçültün.")
+        return True
+
+    @staticmethod
+    def _scan_text_runs(paragraphs, embedded):
+        """Aynı biçimli OCR parçalarını birleştirip açık paragraf sonlarını ayır."""
+        result = []
+        for row in paragraphs:
+            runs = []
+            for frag in row:
+                path = _fragment_font(frag, embedded)
+                style = (path, frag["size"], frag["color"])
+                if runs and runs[-1][0] == style:
+                    runs[-1] = (style, runs[-1][1] + frag["text"])
+                else:
+                    runs.append((style, frag["text"]))
+            result.append(runs)
+        return result
+
+    @staticmethod
+    def _scan_wrap(rows, width, indent, scale, fonts):
+        """Kelimeleri sütuna sığdır, tek başına taşan uzun kelimeyi harften böl."""
+        output = []
+        for row in rows:
+            line, pending = [], []
+            used = 0.0
+            available = width - indent if not output else width
+            for style, text in row:
+                path, size, _ = style
+                font = fonts[path]
+                for token in re.findall(r"\s+|\S+", text):
+                    advance = font.text_length(token, fontsize=size * scale)
+                    if token.isspace():
+                        if line:
+                            pending.append((style, token, advance))
+                        continue
+                    spaces = sum(part[2] for part in pending)
+                    if line and used + spaces + advance > available:
+                        output.append(line)
+                        line, pending = [], []
+                        used, spaces, available = 0.0, 0.0, width
+                    line.extend(pending)
+                    used += spaces
+                    pending = []
+                    if advance <= available:
+                        line.append((style, token, advance))
+                        used += advance
+                    else:
+                        for char in token:
+                            cw = font.text_length(char, fontsize=size * scale)
+                            if line and used + cw > available:
+                                output.append(line)
+                                line, used, available = [], 0.0, width
+                            line.append((style, char, cw))
+                            used += cw
+            output.append(line)
+        return output
+
+    def _replace_scan_paragraph(self, index, block, original, paragraphs, others, bounds, embedded, auto_fit):
+        lines = block["lines"]
+        rect = fitz.Rect(block["bbox"])
+        em = block["size"]
+        rows = self._scan_text_runs(paragraphs, embedded)
+        before = self._scan_text_runs(original or [], embedded)
+        fonts = {path: fitz.Font(fontfile=str(path)) for path in {s[0] for row in rows for s, _ in row}}
+        baselines = [float(np.median([sp["origin"][1] for sp in ln["spans"]])) for ln in lines]
+        step = float(np.median(np.diff(baselines))) if len(lines) > 1 else em * 1.2
+        neighbors = [line for other in others for line in other["lines"]]
+        bottom = bounds.y1 - 3
+        for line in neighbors:
+            box = fitz.Rect(line["bbox"])
+            if box.x0 < rect.x1 and box.x1 > rect.x0 and box.y0 > baselines[-1] - em * 0.3:
+                next_base = min(sp["origin"][1] for sp in line["spans"])
+                next_size = max(sp["size"] for sp in line["spans"])
+                bottom = min(bottom, max(box.y0, next_base - next_size * 0.88) - 0.4)
+
+        # İlk değişikliğin üstündeki satırları hem taramada hem metin katmanında bırak.
+        first = offset = 0
+        if rows and before and len(lines) > 1:
+            old = [(style, c) for style, text in before[0] for c in text]
+            new = [(style, c) for style, text in rows[0] for c in text]
+            common = next((i for i, pair in enumerate(zip(old, new)) if pair[0] != pair[1]),
+                          min(len(old), len(new)))
+            for line in lines[:-1]:
+                length = sum(map(len, line["flow_chunks"]))
+                if offset + length > common:
+                    break
+                offset += length
+                first += 1
+            # Önceki satırın sonundaki yarım kelimeyi de birlikte kaydır.
+            while first and not old[offset - 1][1].isspace():
+                first -= 1
+                offset -= sum(map(len, lines[first]["flow_chunks"]))
+            tail = []
+            for style, text in rows[0]:
+                if offset < len(text):
+                    tail.append((style, text[offset:]))
+                offset = max(0, offset - len(text))
+            # Son satıra ekleme yapıldığında sadece o satırı küçültme. Gerekirse
+            # paragrafın tamamındaki satır aralıklarını birlikte ayarla.
+            if first:
+                count = len(self._scan_wrap([tail, *rows[1:]], rect.width, 0, 1, fonts))
+                if baselines[first] + (count - 1) * 1.02 * em + em * 0.24 > bottom:
+                    first = 0
+            if first:
+                rows[0] = tail
+
+        neighbors.extend(lines[:first])
+        target = fitz.Rect(lines[first]["bbox"])
+        for line in lines[first + 1:]:
+            target |= fitz.Rect(line["bbox"])
+        clean = self._tighten_span_bounds(target, neighbors, bounds)
+        if clean.is_empty:
+            raise ValueError("Paragraf sınırları ayırt edilemedi.")
+        with self._preserve_annots(index) as page:
+            page.add_redact_annot(clean, fill=False)
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+
+        # Görünür PDF yazısı önceki düzenlemede tarama piksellerinin yerini almış olabilir.
+        hidden = [ln for ln in lines[first:] if any(sp["hidden"] for sp in ln["spans"])]
+        if hidden:
+            ink = fitz.Rect(hidden[0]["bbox"])
+            for line in hidden[1:]:
+                ink |= fitz.Rect(line["bbox"])
+            band = self._wipe_scanned_line(index, ink, neighbors, bounds, row_height=step)
+            if band is None:
+                raise ValueError("Taramada paragraf sınırları ayırt edilemedi.")
+        if not any(text.strip() for row in rows for _, text in row):
+            return 1.0
+
+        indent = max(0, lines[0]["bbox"][0] - rect.x0) if not first else 0
+        # Önce doğal puntoda sar. Boşluk biterse önce satır aralığını daralt.
+        top = baselines[first] - 0.82 * em
+        for percent in range(100, 59 if auto_fit else 99, -1):
+            scale = percent / 100
+            wrapped = self._scan_wrap(rows, rect.width, indent, scale, fonts)
+            sizes = [max((style[1] for style, _, _ in row), default=em) * scale for row in wrapped]
+            heights = [max(a, b) for a, b in zip(sizes, sizes[1:])]
+            space = bottom - top - sizes[0] * 0.82 - sizes[-1] * 0.24
+            if space >= sum(heights) * 1.02:
+                break
+        else:
+            raise ValueError("Paragraf alttaki içeriğe taşıyor. Metni kısaltın veya puntoyu küçültün.")
+
+        leading = min(max(1.02, step / em), space / sum(heights)) if heights else 1
+        baseline = top + sizes[0] * 0.82
+        page = self.doc[index]
+        for i, row in enumerate(wrapped):
+            x = rect.x0 + (indent if i == 0 else 0)
+            if i:
+                baseline += heights[i - 1] * leading
+            # Aynı stili taşıyan sözcükleri tek PDF metin işlemiyle yaz.
+            runs = []
+            for style, text, advance in row:
+                if runs and runs[-1][0] == style:
+                    runs[-1][1] += text
+                else:
+                    runs.append([style, text, x])
+                x += advance
+            for (path, size, color), text, start in runs:
+                if not page.insert_text((start, baseline), text, fontsize=size * scale,
+                                        fontname=f"Sayfa_{path.stem}", fontfile=str(path),
+                                        color=_hex_to_rgb(color), render_mode=0):
+                    raise ValueError("Metin sayfaya sığmıyor.")
+        return scale
+
+    def _replace_scan_row(self, index, block, original, row, others, bounds, embedded, auto_fit):
+        """Tarama görselini ve üzerindeki aranabilir yazıyı aynı taban çizgisinde düzenle."""
+        spans = block["lines"][0]["spans"]
+        rect = fitz.Rect(block["bbox"])
+        start, end, new_end = 0, len(spans), len(row)
+        if original and len(original) == len(spans):
+            while start < min(end, new_end) and original[start] == row[start]:
+                start += 1
+            # Satır sonu silinirken kalan son sözcüğün boşluğu da silinmiş olabilir.
+            if start + 1 == new_end and new_end < end:
+                last = original[start]
+                if dict(last, text=last["text"].rstrip()) == row[start]:
+                    start += 1
+            while end > start and new_end > start and original[end - 1] == row[new_end - 1]:
+                end -= 1
+                new_end -= 1
+        # Yeni bir parça araya giriyorsa onu izleyen kelimeleri de yeniden yerleştir.
+        if start == end or (start == new_end and end < len(spans)):
+            start = min(start, len(spans) - 1)
+            end, new_end = len(spans), len(row)
+
+        fonts = {}
+
+        def measure(frag):
+            path = _fragment_font(frag, embedded)
+            if path not in fonts:
+                fonts[path] = fitz.Font(fontfile=str(path))
+            return path, fonts[path].text_length(frag["text"], fontsize=frag["size"])
+
+        metrics = [measure(frag) for frag in row]
+        if end < len(spans):
+            gap = spans[end]["origin"][0] - spans[start]["origin"][0]
+            width = sum(w for _, w in metrics[start:new_end])
+            if gap <= 0 or width > gap * 1.08 or width < gap * 0.85:
+                end, new_end = len(spans), len(row)
+
+        left = spans[start]["origin"][0] - 1 if start else None
+        right = spans[end]["origin"][0] - 1 if end < len(spans) else None
+        # Önceki düzenlemede görünür PDF metnine dönüşmüş satırın altında mürekkep kalmaz.
+        has_ocr = any(sp["hidden"] for sp in spans)
+        band = self._wipe_scanned_line(index, rect, others, bounds, (left, right)) if has_ocr else None
+        if has_ocr and band is None and (left is not None or right is not None):
+            # Dar boşlukta bir harfi kesme riski varsa satırın tamamını yerleştir.
+            start, end, new_end = 0, len(spans), len(row)
+            band = self._wipe_scanned_line(index, rect, others, bounds)
+
+        x = spans[start]["origin"][0]
+        baseline = float(np.median([sp["origin"][1] for sp in spans[start:end]]))
+        limit = spans[end]["origin"][0] if end < len(spans) else rect.x1
+        if end == len(spans):
+            # Kısa son satırları, aynı sütundaki diğer satırların kenarına kadar uzat.
+            for other in others:
+                box = fitz.Rect(other["bbox"])
+                if abs(box.x0 - rect.x0) < 12 and abs(box.y0 - rect.y0) < 3 * rect.height:
+                    limit = max(limit, box.x1)
+            for other in others:
+                box = fitz.Rect(other["bbox"])
+                if box.x0 >= rect.x1 - 1 and box.y0 < baseline < box.y1:
+                    limit = min(limit, box.x0 - 2)
+
+        # Gizli OCR kutusunun yüksekliği komşu satırlarla örtüşebilir.
+        # Görseldeki boşlukları ve gerçek glif ölçülerini kullan.
+        if band is None:
+            if has_ocr:
+                raise ValueError("Taramada satır sınırları ayırt edilemedi. Değişiklik uygulanmadı.")
+            band = self._tighten_span_bounds(rect, others, bounds)
+        width = sum(w for _, w in metrics[start:new_end])
+        ascent = descent = 0
+        for frag, (path, _) in zip(row[start:new_end], metrics[start:new_end]):
+            bbox = ImageFont.truetype(str(path), 128).getbbox(frag["text"], anchor="ls")
+            ascent = max(ascent, -bbox[1] * frag["size"] / 128)
+            descent = max(descent, bbox[3] * frag["size"] / 128)
+        # Sözcük değiştirilince iki taraftaki özgün sözcük aralıklarını koru.
+        stretch_word = (limit - x) / width if end < len(spans) and width else 1.0
+        fit = min(1.0, (limit - x) / max(0.01, width * stretch_word),
+                  (band.height - 0.4) / max(0.01, ascent + descent))
+        if width and (fit < 0.45 or (not auto_fit and fit < 0.99)):
+            raise ValueError("Metin taramadaki satıra sığmıyor. Metni kısaltın veya puntoyu küçültün.")
+        baseline = max(band.y0 + 0.2 + ascent * fit, min(baseline, band.y1 - 0.2 - descent * fit))
+
+        page = self.doc[index]
+        for i, (frag, (path, advance)) in enumerate(zip(row, metrics)):
+            keep = i < start or i >= new_end
+            if keep:
+                old_i = i if i < start else end + i - new_end
+                sp = spans[old_i]
+                pos = fitz.Point(sp["origin"])
+                size = frag["size"]
+                invisible = sp["hidden"]
+                span_width = fitz.Rect(sp["bbox"]).width
+                if sp["text"].endswith(" ") and not frag["text"].endswith(" "):
+                    span_width = fonts[path].text_length(frag["text"], fontsize=size)
+                if frag["text"].endswith(" ") and old_i + 1 < len(spans):
+                    span_width = max(span_width, spans[old_i + 1]["origin"][0] - pos.x)
+                stretch = span_width / max(advance, 0.01)
+            else:
+                pos = fitz.Point(x, baseline)
+                size = frag["size"] * fit
+                invisible = False
+                stretch = stretch_word
+                x += advance * fit * stretch
+            # Değişmeyen tarama pikselleri üzerinde yalnızca aranabilir OCR yazısı kalsın.
+            written = page.insert_text(
+                pos, frag["text"], fontname=f"Sayfa_{path.stem}", fontfile=str(path),
+                fontsize=size, color=_hex_to_rgb(frag["color"]),
+                render_mode=3 if invisible else 0,
+                morph=(pos, fitz.Matrix(stretch, 1)) if stretch != 1 and advance else None,
+            )
+            if not written and frag["text"].strip():
+                raise ValueError("Metin taramadaki satıra sığmıyor.")
+        return fit
+
+    def replace_block_html(self, index, block_item, rich_paragraphs, origin=None, auto_fit=True, original=None):
+        """Önce satırda yerinde düzenlemeyi dener, taşmada zengin metni yeniden yerleştirir."""
+        if block_item is None and origin is None:
+            raise ValueError("Metnin konumunu sayfa üzerinde seçin.")
+
+        all_blocks = self.paragraph_blocks(index)
+        page = self.doc[index]
+        bounds = (page.rect * page.derotation_matrix).normalize()
+        block_rect = None
+        tight_rect = None
+        other_blocks = all_blocks
+        scan_band = None
+        embedded = self._embedded_fonts(page, rich_paragraphs)
+        has_image = False
+
+        if block_item is not None:
+            block_rect = fitz.Rect(block_item["bbox"]).normalize()
+            other_blocks = [
+                b for b in all_blocks
+                if b.get("block_no") != block_item.get("block_no")
+                and not (
+                    fitz.Rect(b["bbox"]).intersects(block_rect)
+                    and block_rect.get_area() > 0
+                    and (fitz.Rect(b["bbox"]) & block_rect).get_area() / block_rect.get_area() > 0.75
+                )
+            ]
+            if original and rich_paragraphs and self._edit_line_ends(
+                index, block_item, original, rich_paragraphs, other_blocks, bounds, embedded
+            ):
+                return 1.0
+            tight_rect = self._tighten_span_bounds(block_rect, other_blocks, bounds)
+            has_image = any(fitz.Rect(info["bbox"]).intersects(tight_rect) for info in page.get_image_info())
+
+        has_content = any(
+            (frag.get("text") or "").strip()
+            for p_frags in rich_paragraphs
+            for frag in p_frags
+        )
+        applied_scale = 1.0
+
+        with self.edit("Metin düzenleme"):
+            del page
+            if block_item is not None:
+                if block_item.get("is_scanned") and tuple(block_item["direction"]) == (1.0, 0.0):
+                    flow = len(block_item["lines"]) > 1
+                    if not flow and has_content and len(rich_paragraphs) == 1:
+                        # Tek satırlık bir paragraf da yazı uzayınca aşağı doğru büyüyebilir.
+                        runs = self._scan_text_runs(rich_paragraphs, embedded)[0]
+                        width = sum(fitz.Font(fontfile=str(path)).text_length(text, fontsize=size)
+                                    for (path, size, _), text in runs)
+                        flow = width > block_rect.width * 1.04
+                    if flow:
+                        return self._replace_scan_paragraph(
+                            index, block_item, original, rich_paragraphs, other_blocks, bounds, embedded, auto_fit
+                        )
+                with self._preserve_annots(index) as clean_page:
+                    clean_page.add_redact_annot(tight_rect, fill=False)
+                    clean_page.apply_redactions(
+                        images=fitz.PDF_REDACT_IMAGE_NONE,
+                        graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                    )
+                if has_image and block_item.get("is_scanned") and not tight_rect.is_empty:
+                    if has_content and len(rich_paragraphs) == 1 and tuple(block_item["direction"]) == (1.0, 0.0):
+                        return self._replace_scan_row(
+                            index, block_item, original[0] if original else None, rich_paragraphs[0],
+                            other_blocks, bounds, embedded, auto_fit,
+                        )
+                    scan_band = self._wipe_scanned_line(index, block_rect, other_blocks, bounds)
+
+            page = self.doc[index]
+            if has_content:
+                bounds = (page.rect * page.derotation_matrix).normalize()
+                html, css, fonts_dir = build_html_and_css(rich_paragraphs, embedded=embedded)
+                archive = fitz.Archive(str(fonts_dir))
+                for faces in embedded.values():
+                    for path, font in faces:
+                        archive.add((font.buffer, path.name))
+
+                if block_item is not None:
+                    direction = block_item.get("direction", (1.0, 0.0))
+                    horizontal = abs(direction[0] - 1.0) < 0.05 and abs(direction[1]) < 0.05
+                    if horizontal:
+                        right_limit = bounds.x1 - 4.0
+                        has_right_sibling = False
+                        for other in other_blocks:
+                            o = fitz.Rect(other["bbox"]).normalize()
+                            if o.x0 >= block_rect.x1 - 2.0 and min(block_rect.y1, o.y1) - max(block_rect.y0, o.y0) > 2.0:
+                                has_right_sibling = True
+                                right_limit = min(right_limit, o.x0 - 3.0)
+
+                        x0 = max(bounds.x0 + 1.0, min(block_rect.x0, bounds.x1 - 24.0))
+                        y0 = max(bounds.y0 + 1.0, block_rect.y0 - 2.0)
+                        if has_right_sibling:
+                            x1 = max(x0 + 24.0, right_limit)
+                        else:
+                            default_right = bounds.x1 - max(18.0, bounds.width * 0.04)
+                            x1 = min(right_limit, max(block_rect.x1 + 10.0, default_right))
+
+                        next_block_y0 = bounds.y1 - 4.0
+                        for other in other_blocks:
+                            o = fitz.Rect(other["bbox"]).normalize()
+                            if o.x1 > x0 + 1.0 and o.x0 < x1 - 1.0 and o.y0 >= block_rect.y1 - 1.5:
+                                next_block_y0 = min(next_block_y0, o.y0 - 2.0)
+
+                        dom_size = max(
+                            (float(f.get("size", 11.0)) for p_frags in rich_paragraphs for f in p_frags),
+                            default=11.0,
+                        )
+                        if has_right_sibling:
+                            safe_max_y1 = min(next_block_y0, block_rect.y1 + max(4.0, dom_size * 0.35))
+                        else:
+                            expand_allow = max(block_rect.height * 1.5, dom_size * 4.0, 24.0)
+                            safe_max_y1 = min(next_block_y0, block_rect.y1 + expand_allow)
+                        safe_max_y1 = min(bounds.y1 - 2.0, max(y0 + dom_size * 1.45, safe_max_y1))
+
+                        if scan_band is not None:
+                            # Çok satırlı yapıştırma, alttaki basılı satıra taşmamalı.
+                            y0 = scan_band.y0
+                            bottom = min((b["bbox"][1] for b in other_blocks
+                                          if b["bbox"][1] > y0 and b["bbox"][0] < x1
+                                          and b["bbox"][2] > x0), default=bounds.y1)
+                            safe_max_y1 = max(scan_band.y1, min(safe_max_y1, bottom - 1))
+                            if safe_max_y1 - y0 < dom_size * len(rich_paragraphs) * 0.9:
+                                raise ValueError("Taramada yeni satır için yeterli boşluk yok.")
+                        target_rect = fitz.Rect(x0, y0, x1, safe_max_y1)
+                        spare, scale = page.insert_htmlbox(
+                            target_rect,
+                            html,
+                            css=css,
+                            archive=archive,
+                            scale_low=1,
+                        )
+                        if spare < 0:
+                            if auto_fit:
+                                spare, scale = page.insert_htmlbox(
+                                    target_rect,
+                                    html,
+                                    css=css,
+                                    archive=archive,
+                                    scale_low=0,
+                                )
+                            elif scan_band is None:
+                                fallback_rect = fitz.Rect(x0, y0, x1, min(bounds.y1 - 2.0, next_block_y0))
+                                spare, scale = page.insert_htmlbox(
+                                    fallback_rect,
+                                    html,
+                                    css=css,
+                                    archive=archive,
+                                    scale_low=1,
+                                )
+                                if spare < 0:
+                                    spare, scale = page.insert_htmlbox(
+                                        fallback_rect,
+                                        html,
+                                        css=css,
+                                        archive=archive,
+                                        scale_low=0,
+                                    )
+                        if spare < 0:
+                            raise ValueError("Metin sayfaya sığmıyor. Yazı boyutunu küçültün veya yeni satır ekleyin.")
+                        applied_scale = float(scale)
+                    else:
+                        # Dönük metinlerde de her parça kendi yazı tipiyle çizilir.
+                        angle = math.degrees(math.atan2(-direction[1], direction[0]))
+                        matrix = fitz.Matrix(angle)
+                        original_lines = block_item["lines"]
+                        for i, row in enumerate(rich_paragraphs):
+                            if i < len(original_lines):
+                                pos = fitz.Point(original_lines[i]["spans"][0]["origin"])
+                            else:
+                                pos = baseline + fitz.Point(-direction[1], direction[0]) * height
+                            baseline = fitz.Point(pos)
+                            height = max((f["size"] for f in row), default=12.0) * 1.25
+                            for frag in row:
+                                text = frag["text"]
+                                path = _fragment_font(frag, embedded)
+                                font = fitz.Font(fontfile=str(path))
+                                page.insert_text(
+                                    pos, text, fontsize=frag["size"], fontname=f"Sayfa_{path.stem}",
+                                    fontfile=str(path), color=_hex_to_rgb(frag["color"]), morph=(pos, matrix),
+                                )
+                                pos += fitz.Point(direction) * font.text_length(text, fontsize=frag["size"])
+                else:
+                    pt = fitz.Point(origin)
+                    dom_size = max(
+                        (float(f.get("size", 12.0)) for p_frags in rich_paragraphs for f in p_frags),
+                        default=12.0,
+                    )
+                    right_margin = max(16.0, min(40.0, bounds.width * 0.04))
+                    x0 = max(bounds.x0 + 2.0, min(pt.x, bounds.x1 - 28.0))
+                    y0 = max(bounds.y0 + 2.0, min(pt.y - dom_size * 0.9, bounds.y1 - dom_size * 1.4))
+                    x1 = max(x0 + 24.0, bounds.x1 - right_margin)
+                    y1 = bounds.y1 - 4.0
+                    box = fitz.Rect(x0, y0, x1, y1)
+                    spare, scale = page.insert_htmlbox(
+                        box,
+                        html,
+                        css=css,
+                        archive=archive,
+                        scale_low=1,
+                    )
+                    if spare < 0:
+                        spare, scale = page.insert_htmlbox(
+                            box,
+                            html,
+                            css=css,
+                            archive=archive,
+                            scale_low=0,
+                        )
+                    if spare < 0:
+                        raise ValueError("Metin sayfaya sığmıyor. Yazı boyutunu küçültün veya yeni satır ekleyin.")
+                    applied_scale = float(scale)
+
+        return applied_scale
 
     def change_rich_block(self, index, block_item, rich_lines):
         """Çoklu stile sahip bir bloğu her parçasının rengi, fontu ve puntosunu koruyarak PDF'e yazar."""
